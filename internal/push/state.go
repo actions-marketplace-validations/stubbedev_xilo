@@ -17,6 +17,7 @@ import (
 
 	"github.com/stubbedev/xilo/internal/bloom"
 	"github.com/stubbedev/xilo/internal/chunk"
+	"github.com/stubbedev/xilo/internal/narinfo"
 )
 
 // manifestMaxAge prunes manifests untouched for this long. Store paths are
@@ -24,10 +25,18 @@ import (
 // paths it will never push again.
 const manifestMaxAge = 30 * 24 * time.Hour
 
-// stateDir is where the client caches manifests and filters. XILO_CACHE_DIR
+// Environment variables that change how a push works on this machine.
+const (
+	EnvCacheDir     = "XILO_CACHE_DIR"
+	EnvExternalDump = "XILO_EXTERNAL_DUMP"
+)
+
+const filterDir = "filters"
+
+// StateDir is where the client caches manifests and filters. XILO_CACHE_DIR
 // overrides it (tests, CI, read-only HOME); empty disables caching entirely.
-func stateDir() string {
-	if d := os.Getenv("XILO_CACHE_DIR"); d != "" {
+func StateDir() string {
+	if d := os.Getenv(EnvCacheDir); d != "" {
 		return d
 	}
 	d, err := os.UserCacheDir()
@@ -40,7 +49,7 @@ func stateDir() string {
 // manifestDir namespaces manifests by chunking params: the same NAR splits into
 // a different chunk list under different params, and params are server-dictated.
 func manifestDir(p chunk.Params) string {
-	d := stateDir()
+	d := StateDir()
 	if d == "" {
 		return ""
 	}
@@ -57,7 +66,7 @@ func manifestDir(p chunk.Params) string {
 // whose contents don't match the NAR hash being claimed.
 func loadManifest(p chunk.Params, storeHash, narHash string) []string {
 	dir := manifestDir(p)
-	if dir == "" || !validHash(storeHash) || narHash == "" {
+	if dir == "" || !narinfo.ValidStoreHash(storeHash) || narHash == "" {
 		return nil
 	}
 	data, err := os.ReadFile(filepath.Join(dir, storeHash))
@@ -78,7 +87,7 @@ func loadManifest(p chunk.Params, storeHash, narHash string) []string {
 
 func saveManifest(p chunk.Params, storeHash, narHash string, chunks []string) {
 	dir := manifestDir(p)
-	if dir == "" || !validHash(storeHash) || narHash == "" || len(chunks) == 0 {
+	if dir == "" || !narinfo.ValidStoreHash(storeHash) || narHash == "" || len(chunks) == 0 {
 		return
 	}
 	if strings.ContainsAny(narHash, "\n\r") {
@@ -88,7 +97,7 @@ func saveManifest(p chunk.Params, storeHash, narHash string, chunks []string) {
 		return
 	}
 	body := narHash + "\n" + strings.Join(chunks, "\n")
-	writeFileAtomic(filepath.Join(dir, storeHash), []byte(body))
+	_ = WriteFileAtomic(filepath.Join(dir, storeHash), []byte(body), stateFileMode)
 }
 
 // pruneState drops manifests older than manifestMaxAge, at most once a day
@@ -105,7 +114,7 @@ func pruneState(p chunk.Params) {
 	if os.MkdirAll(dir, 0o755) != nil {
 		return
 	}
-	writeFileAtomic(stamp, nil)
+	_ = WriteFileAtomic(stamp, nil, stateFileMode)
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return
@@ -113,7 +122,7 @@ func pruneState(p chunk.Params) {
 	cutoff := time.Now().Add(-manifestMaxAge)
 	for _, e := range entries {
 		fi, err := e.Info()
-		if err != nil || !validHash(e.Name()) || fi.ModTime().After(cutoff) {
+		if err != nil || !narinfo.ValidStoreHash(e.Name()) || fi.ModTime().After(cutoff) {
 			continue
 		}
 		os.Remove(filepath.Join(dir, e.Name()))
@@ -128,7 +137,7 @@ const logMax = 4 << 20
 // OpenLog opens the log a detached push writes to, creating the state dir and
 // truncating the file if it has outgrown logMax. Returns the file and its path.
 func OpenLog() (*os.File, string, error) {
-	dir := stateDir()
+	dir := StateDir()
 	if dir == "" {
 		return nil, "", errors.New("no user cache directory for the push log")
 	}
@@ -148,21 +157,21 @@ func OpenLog() (*os.File, string, error) {
 
 // ---- chunk presence filter ----
 
-// filterKey names the on-disk copy of one server+cache's filter. Hashed: a base
-// URL is not a filename.
-func filterKey(base, cache string) string {
-	sum := sha256.Sum256([]byte(base + "\x00" + cache))
+// StateKey names an on-disk state file kept per server, cache and whatever else
+// it depends on. Hashed: a base URL is not a filename.
+func StateKey(parts ...string) string {
+	sum := sha256.Sum256([]byte(strings.Join(parts, "\x00")))
 	return hex.EncodeToString(sum[:16])
 }
 
 // cachedFilter returns the stored filter body, its ETag, and how long ago it
 // was fetched. A body with no ETag is still usable — just not revalidatable.
 func cachedFilter(key string) (body []byte, etag string, age time.Duration) {
-	dir := stateDir()
+	dir := StateDir()
 	if dir == "" {
 		return nil, "", 0
 	}
-	path := filepath.Join(dir, "filters", key)
+	path := filepath.Join(dir, filterDir, key)
 	body, err := os.ReadFile(path)
 	if err != nil {
 		return nil, "", 0
@@ -176,28 +185,28 @@ func cachedFilter(key string) (body []byte, etag string, age time.Duration) {
 }
 
 func saveFilter(key, etag string, body []byte) {
-	dir := stateDir()
+	dir := StateDir()
 	if dir == "" {
 		return
 	}
-	dir = filepath.Join(dir, "filters")
+	dir = filepath.Join(dir, filterDir)
 	if os.MkdirAll(dir, 0o755) != nil {
 		return
 	}
 	path := filepath.Join(dir, key)
-	writeFileAtomic(path, body)
-	writeFileAtomic(path+".etag", []byte(etag))
+	_ = WriteFileAtomic(path, body, stateFileMode)
+	_ = WriteFileAtomic(path+".etag", []byte(etag), stateFileMode)
 }
 
 // touchFilter marks a revalidated (304) copy as fresh so the next push inside
 // the freshness window skips the request entirely.
 func touchFilter(key string) {
-	dir := stateDir()
+	dir := StateDir()
 	if dir == "" {
 		return
 	}
 	now := time.Now()
-	os.Chtimes(filepath.Join(dir, "filters", key), now, now)
+	os.Chtimes(filepath.Join(dir, filterDir, key), now, now)
 }
 
 func parseFilter(body []byte) *bloom.Filter {
@@ -213,33 +222,30 @@ func parseFilter(body []byte) *bloom.Filter {
 
 // ---- helpers ----
 
-// writeFileAtomic writes via a temp file + rename so a killed push (or two
-// concurrent ones) can never leave a half-written manifest behind.
-func writeFileAtomic(path string, data []byte) {
+const stateFileMode os.FileMode = 0o600
+
+// WriteFileAtomic writes via a temp file + rename so a killed process (or two
+// concurrent ones) can never leave a half-written file behind, and nobody can
+// read the contents before they carry perm. A symlink keeps pointing where it
+// did; its target is what gets replaced.
+func WriteFileAtomic(path string, data []byte, perm os.FileMode) error {
+	if target, err := filepath.EvalSymlinks(path); err == nil {
+		path = target
+	}
 	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*")
 	if err != nil {
-		return
+		return fmt.Errorf("write %s: %w", path, err)
 	}
 	name := tmp.Name()
 	_, werr := tmp.Write(data)
-	cerr := tmp.Close()
-	if werr != nil || cerr != nil || os.Rename(name, path) != nil {
-		os.Remove(name)
+	err = errors.Join(werr, tmp.Chmod(perm), tmp.Close())
+	if err == nil {
+		err = os.Rename(name, path)
 	}
-}
-
-// validHash guards path construction: a store hash reaches us from nix output
-// and must never contain a separator.
-func validHash(s string) bool {
-	if len(s) != 32 {
-		return false
+	if err != nil {
+		return fmt.Errorf("write %s: %w", path, errors.Join(err, os.Remove(name)))
 	}
-	for _, r := range s {
-		if !strings.ContainsRune("0123456789abcdfghijklmnpqrsvwxyz", r) { // nix base32
-			return false
-		}
-	}
-	return true
+	return nil
 }
 
 func validChunkHash(s string) bool {

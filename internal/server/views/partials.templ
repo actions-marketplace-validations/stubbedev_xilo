@@ -1,6 +1,7 @@
 package views
 
 import (
+	"github.com/stubbedev/xilo/internal/store"
 	"github.com/templui/templui/components/badge"
 	"github.com/templui/templui/components/breadcrumb"
 	"github.com/templui/templui/components/button"
@@ -296,8 +297,10 @@ templ RowActions() {
 // Meta is the secondary fact riding beside a name in a list row — a plan's
 // limits, an organization's usage. Mono because it is always quantities.
 templ Meta() {
-	<span class="min-w-0 truncate font-mono text-xs text-muted-foreground tabular-nums">
-		{ children... }
+	<span class="min-w-0 truncate text-sm">
+		<span class="font-mono text-xs leading-none text-muted-foreground tabular-nums">
+			{ children... }
+		</span>
 	</span>
 }
 
@@ -437,13 +440,13 @@ templ PagerNav(p Pager) {
 		@pagination.Pagination(pagination.Props{Class: "mt-4"}) {
 			@pagination.Content() {
 				@pagination.Item() {
-					@pagination.Previous(pagination.PreviousProps{Href: p.Prev, Disabled: p.Prev == "", Label: T(ctx, "pager.prev"), Attributes: hxSwapAttrs(p.Prev, p.Target)})
+					@pagination.Previous(pagination.PreviousProps{ID: swapFocusID(p.Target, "prev"), Href: p.Prev, Disabled: p.Prev == "", Label: T(ctx, "pager.prev"), Attributes: hxSwapAttrs(p.Prev, p.Target)})
 				}
 				@pagination.Item() {
 					<span class="px-2 text-sm text-muted-foreground tabular-nums">{ itoa(int64(p.Page)) } / { itoa(int64(p.Pages)) }</span>
 				}
 				@pagination.Item() {
-					@pagination.Next(pagination.NextProps{Href: p.Next, Disabled: p.Next == "", Label: T(ctx, "pager.next"), Attributes: hxSwapAttrs(p.Next, p.Target)})
+					@pagination.Next(pagination.NextProps{ID: swapFocusID(p.Target, "next"), Href: p.Next, Disabled: p.Next == "", Label: T(ctx, "pager.next"), Attributes: hxSwapAttrs(p.Next, p.Target)})
 				}
 			}
 		}
@@ -455,6 +458,7 @@ templ PagerNav(p Pager) {
 templ SortHead(s SortCtx, key, label, class string) {
 	@table.Head(table.HeadProps{Class: class}) {
 		<a
+			id={ swapFocusID(s.Target, "sort-"+key) }
 			class="inline-flex items-center gap-1 hover:text-foreground"
 			href={ templ.SafeURL(s.URL(key)) }
 			aria-sort={ ariaSort(s, key) }
@@ -462,7 +466,7 @@ templ SortHead(s SortCtx, key, label, class string) {
 		>
 			<span>{ label }</span>
 			if s.Key == key {
-				if s.Dir == "asc" {
+				if s.Dir == store.SortAsc {
 					@IconClass("chevron-up", 12, "")
 				} else {
 					@IconClass("chevron-down", 12, "")
@@ -535,8 +539,8 @@ templ confirmTriggerButton(c Confirm) {
 // RoleIcon is a person's role as one glyph with the role name in a tooltip
 // and aria-label: superadmin / owner / admin / user / pending.
 templ RoleIcon(role string) {
-	@WithTooltip(T(ctx, "role." + role)) {
-		<span class={ "inline-flex", roleTone(role) } role="img" aria-label={ T(ctx, "role." + role) }>
+	@WithTooltip(T(ctx, "role."+role)) {
+		<span class={ "inline-flex", roleTone(role) } role="img" aria-label={ T(ctx, "role."+role) }>
 			@Icon(roleIcon(role))
 		</span>
 	}
@@ -545,9 +549,9 @@ templ RoleIcon(role string) {
 // StatusGlyph marks an account that is no longer serving normally. Active
 // accounts show nothing: a mark on every row would say only "this is a row".
 templ StatusGlyph(status string) {
-	if status == "readonly" || status == "suspended" {
-		@WithTooltip(T(ctx, "status." + status)) {
-			<span class={ "inline-flex", accountStatusTone(status) } role="img" aria-label={ T(ctx, "status." + status) }>
+	if status == store.StatusReadOnly || status == store.StatusSuspended {
+		@WithTooltip(T(ctx, "status."+status)) {
+			<span class={ "inline-flex", accountStatusTone(status) } role="img" aria-label={ T(ctx, "status."+status) }>
 				@Icon(accountStatusIcon(status))
 			</span>
 		}
@@ -557,8 +561,8 @@ templ StatusGlyph(status string) {
 // StatusIcon renders a token's status as one glyph (check, clock, ban); the
 // word rides in the tooltip and the aria-label.
 templ StatusIcon(status string) {
-	@WithTooltip(T(ctx, "tok." + status)) {
-		<span class={ "inline-flex", statusTone(status) } role="img" aria-label={ T(ctx, "tok." + status) }>
+	@WithTooltip(T(ctx, "tok."+status)) {
+		<span class={ "inline-flex", statusTone(status) } role="img" aria-label={ T(ctx, "tok."+status) }>
 			@Icon(statusIcon(status))
 		</span>
 	}
@@ -601,7 +605,9 @@ templ SettingRow(label, value string) {
 		<div class="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
 			<p class="text-sm font-medium">{ label }</p>
 			if value != "" {
-				<span class="min-w-0 truncate font-mono text-xs text-muted-foreground">{ value }</span>
+				@Meta() {
+					{ value }
+				}
 			}
 		</div>
 		<div class="flex shrink-0 items-center gap-2">

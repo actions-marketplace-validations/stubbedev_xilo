@@ -12,7 +12,6 @@ package bloom
 import (
 	"encoding/binary"
 	"errors"
-	"hash/fnv"
 	"math"
 )
 
@@ -38,7 +37,8 @@ var magic = [4]byte{'x', 'b', 'f', '1'}
 // Filter is an immutable-after-build bloom filter. Add is not safe for
 // concurrent use; Has is (the bits never change once built).
 type Filter struct {
-	bits []uint64
+	body []byte // the marshalled filter
+	bits []byte // body past its header
 	m    uint64 // bit count, always a power of two
 	k    uint32
 }
@@ -58,32 +58,58 @@ func New(n int) *Filter {
 	for m < want {
 		m <<= 1
 	}
-	k := uint32(math.Round(float64(m) / float64(n) * math.Ln2))
-	return &Filter{bits: make([]uint64, m/64), m: m, k: min(max(k, 1), maxProbes)}
+	k := min(max(uint32(math.Round(float64(m)/float64(n)*math.Ln2)), 1), maxProbes)
+	body := make([]byte, headerSize+m/8)
+	copy(body, magic[:])
+	binary.LittleEndian.PutUint32(body[4:], k)
+	binary.LittleEndian.PutUint64(body[8:], m)
+	return &Filter{body: body, bits: body[headerSize:], m: m, k: k}
 }
 
 // Len reports the marshalled size in bytes, so callers can decide whether
 // shipping the filter is worth it before building the body.
-func (f *Filter) Len() int { return headerSize + len(f.bits)*8 }
+func (f *Filter) Len() int { return len(f.body) }
 
 // probes derives the k bit positions for s. The inputs are sha256 hex digests
-// (already uniformly distributed), so two FNV-1a variants are ample mixing for
-// Kirsch-Mitzenmacher double hashing.
+// (already uniformly distributed), so two FNV variants are ample mixing for
+// Kirsch-Mitzenmacher double hashing. Inlined FNV rather than hash/fnv: the
+// filter is probed once per chunk of every push and rebuilt over every stored
+// chunk, and the stdlib type heap-allocates its state (plus a []byte copy of
+// the input) on each of those.
 func (f *Filter) probes(s string) (h1, h2 uint64) {
-	a := fnv.New64a()
-	a.Write([]byte(s))
-	h1 = a.Sum64()
-	b := fnv.New64()
-	b.Write([]byte(s))
-	h2 = b.Sum64() | 1 // odd, so h1+i*h2 walks the whole table
+	h1 = fnv1a(s)
+	h2 = fnv1(s) | 1 // odd, so h1+i*h2 walks the whole table
 	return h1, h2
+}
+
+const (
+	fnvOffset64 = 14695981039346656037
+	fnvPrime64  = 1099511628211
+)
+
+func fnv1a(s string) uint64 {
+	h := uint64(fnvOffset64)
+	for i := range len(s) {
+		h ^= uint64(s[i])
+		h *= fnvPrime64
+	}
+	return h
+}
+
+func fnv1(s string) uint64 {
+	h := uint64(fnvOffset64)
+	for i := range len(s) {
+		h *= fnvPrime64
+		h ^= uint64(s[i])
+	}
+	return h
 }
 
 func (f *Filter) Add(s string) error {
 	h1, h2 := f.probes(s)
 	for i := range uint64(f.k) {
 		bit := (h1 + i*h2) & (f.m - 1)
-		f.bits[bit/64] |= 1 << (bit % 64)
+		f.bits[bit/8] |= 1 << (bit % 8)
 	}
 	return nil
 }
@@ -93,7 +119,7 @@ func (f *Filter) Has(s string) bool {
 	h1, h2 := f.probes(s)
 	for i := range uint64(f.k) {
 		bit := (h1 + i*h2) & (f.m - 1)
-		if f.bits[bit/64]&(1<<(bit%64)) == 0 {
+		if f.bits[bit/8]&(1<<(bit%8)) == 0 {
 			return false
 		}
 	}
@@ -102,21 +128,13 @@ func (f *Filter) Has(s string) bool {
 
 const headerSize = 4 + 4 + 8 // magic + k + m
 
-// Marshal encodes the filter: magic, k, bit count, then the bit words.
-func (f *Filter) Marshal() []byte {
-	out := make([]byte, headerSize+len(f.bits)*8)
-	copy(out, magic[:])
-	binary.LittleEndian.PutUint32(out[4:], f.k)
-	binary.LittleEndian.PutUint64(out[8:], f.m)
-	for i, w := range f.bits {
-		binary.LittleEndian.PutUint64(out[headerSize+i*8:], w)
-	}
-	return out
-}
+// Marshal returns the encoded filter: magic, k, bit count, then the bits. It is
+// the filter's own memory, not a copy.
+func (f *Filter) Marshal() []byte { return f.body }
 
 var errBadFilter = errors.New("bloom: malformed filter")
 
-// Unmarshal parses a filter body. Every field is validated: the body arrives
+// Unmarshal parses a filter body, which the filter keeps. Every field is validated: the body arrives
 // over the network, and a bogus m would index out of range on the first Has.
 func Unmarshal(b []byte) (*Filter, error) {
 	if len(b) < headerSize || [4]byte(b[:4]) != magic {
@@ -127,9 +145,5 @@ func Unmarshal(b []byte) (*Filter, error) {
 	if k < 1 || k > 64 || m < 64 || m&(m-1) != 0 || uint64(len(b)-headerSize) != m/8 {
 		return nil, errBadFilter
 	}
-	f := &Filter{bits: make([]uint64, m/64), m: m, k: k}
-	for i := range f.bits {
-		f.bits[i] = binary.LittleEndian.Uint64(b[headerSize+i*8:])
-	}
-	return f, nil
+	return &Filter{body: b, bits: b[headerSize:], m: m, k: k}, nil
 }

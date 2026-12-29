@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -99,6 +100,20 @@ func TestAdoptCandidates(t *testing.T) {
 		}
 	})
 
+	t.Run("skips caches under a suspended account", func(t *testing.T) {
+		if err := db.SetAccountStatus(a.AccountID, StatusSuspended); err != nil {
+			t.Fatal(err)
+		}
+		defer db.SetAccountStatus(a.AccountID, StatusActive)
+		got, err := db.AdoptCandidates(testStorage, b.ID, []string{sh})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != 0 {
+			t.Fatalf("candidates = %d, want 0 for a suspended account", len(got))
+		}
+	})
+
 	// A cache whose account is soft-deleted must never be an adoption source:
 	// its bytes are on their way out and it no longer serves anyone.
 	t.Run("skips caches under a deleted account", func(t *testing.T) {
@@ -153,7 +168,7 @@ func TestCountAndEachChunkHash(t *testing.T) {
 	var want []string
 	for i := range 250 {
 		h := fmt.Sprintf("hash-%03d", i)
-		if err := db.PutChunk("default", h, 10, 5, "k/"+h, 1); err != nil {
+		if err := db.PutChunk(DefaultStorage, h, 10, 5, "k/"+h, 1); err != nil {
 			t.Fatal(err)
 		}
 		want = append(want, h)
@@ -195,35 +210,22 @@ func TestCountAndEachChunkHash(t *testing.T) {
 	})
 }
 
-// The struct CreateCache returns must describe the row it wrote: a caller that
+// The struct AddCache returns must describe the row it wrote: a caller that
 // used it for storage lookups with Storage empty would silently read the
 // default backend, even for a cache that lives somewhere else.
-func TestCreateCacheReturnsItsStorage(t *testing.T) {
+func TestAddCacheReturnsItsStorage(t *testing.T) {
 	db := openTest(t)
-	created, err := db.CreateCache("acme", "web", true, 40)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if created.Storage != DefaultStorage {
-		t.Fatalf("returned Storage = %q, want %q", created.Storage, DefaultStorage)
-	}
-	read, err := db.GetCache("acme", "web")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if read.Storage != created.Storage {
-		t.Fatalf("row says %q, CreateCache returned %q", read.Storage, created.Storage)
-	}
-	// Moving the cache must be visible on the next read (and not to the stale
-	// struct, which is why the field has to be honest in the first place).
-	if err := db.SetCacheStorage(created.ID, "elsewhere"); err != nil {
-		t.Fatal(err)
-	}
-	read, err = db.GetCache("acme", "web")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if read.Storage != "elsewhere" {
-		t.Fatalf("after move, storage = %q", read.Storage)
+	for name, storage := range map[string]string{"web": DefaultStorage, "bulk": "elsewhere"} {
+		created, err := db.AddCache(CacheSpec{Account: "acme", Name: name, Storage: storage, Public: true, Priority: 40})
+		if err != nil {
+			t.Fatal(err)
+		}
+		read, err := db.GetCache(context.Background(), "acme", name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if created.Storage != storage || read.Storage != storage {
+			t.Fatalf("%s: returned %q, row says %q, want %q", name, created.Storage, read.Storage, storage)
+		}
 	}
 }

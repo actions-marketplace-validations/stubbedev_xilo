@@ -5,14 +5,16 @@ import (
 	"errors"
 	"log"
 	"net/http"
+
+	"github.com/stubbedev/xilo/internal/api"
+
 	netmail "net/mail"
 	"strconv"
 	"strings"
 
-	"golang.org/x/crypto/bcrypt"
-
 	"github.com/stubbedev/xilo/internal/server/views"
 	"github.com/stubbedev/xilo/internal/store"
+	"golang.org/x/crypto/bcrypt"
 )
 
 // Self-service surface: self-registration with plan selection, instance
@@ -21,20 +23,20 @@ import (
 // user and organization. Accounts and caches work the same either way — this
 // flag governs signup, not tenancy.
 
-func (s *Server) registerTenancy(mux *http.ServeMux) {
-	mux.HandleFunc("GET /register", s.handleRegisterForm)
-	mux.HandleFunc("POST /register", s.handleRegister)
-	mux.HandleFunc("POST /admin/settings/instance", s.handleInstanceSettings)
-	mux.HandleFunc("POST /admin/plans", s.handleCreatePlan)
-	mux.HandleFunc("POST /admin/plans/{id}/edit", s.handleEditPlan)
-	mux.HandleFunc("POST /admin/plans/{id}/delete", s.handleDeletePlan)
-	mux.HandleFunc("POST /admin/users/{id}/approve", s.handleApproveUser)
-	mux.HandleFunc("POST /admin/neworg", s.handleUserCreateOrg)
+func (s *Server) registerTenancy(mux router) {
+	mux.HandleFunc(onGet+views.RouteRegister, s.handleRegisterForm)
+	mux.HandleFunc(onPost+views.RouteRegister, s.handleRegister)
+	mux.HandleFunc(onPost+views.RouteSettingsInstance, s.handleInstanceSettings)
+	mux.HandleFunc(onPost+views.RoutePlans, s.handleCreatePlan)
+	mux.HandleFunc(onPost+views.RoutePlanEdit, s.handleEditPlan)
+	mux.HandleFunc(onPost+views.RoutePlanDelete, s.handleDeletePlan)
+	mux.HandleFunc(onPost+views.RouteUserApprove, s.handleApproveUser)
+	mux.HandleFunc(onPost+views.RouteNewOrg, s.handleUserCreateOrg)
 }
 
 // registrationOpen reports whether self-registration is currently possible.
 func (s *Server) registrationOpen() bool {
-	return s.cfg.SelfService && s.db.SettingBool("allow_registrations", false)
+	return s.cfg.SelfService && s.db.SettingBool(store.SettingRegistrations, false)
 }
 
 // validEmail is a light structural check (net/mail) — good enough to reject
@@ -49,7 +51,7 @@ func validEmail(email string) bool {
 
 // requireApproval reports whether new registrations start pending.
 func (s *Server) requireApproval() bool {
-	return s.db.SettingBool("require_approval", true)
+	return s.db.SettingBool(store.SettingRequireApproval, true)
 }
 
 func (s *Server) handleRegisterForm(w http.ResponseWriter, r *http.Request) {
@@ -72,7 +74,7 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	}
 	// Registrations share the login limiter bucket: same bcrypt cost, same
 	// abuse profile.
-	if !s.logins.allow(s.clientIP(r)) {
+	if !s.allowLogin(r) {
 		uiFail(w, r, http.StatusTooManyRequests, views.T(r.Context(), "err.throttled"), nil)
 		return
 	}
@@ -85,9 +87,9 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		views.Register(plans, views.Flash{Msg: msg}).Render(r.Context(), w)
 	}
 
-	username := strings.TrimSpace(r.FormValue("username"))
-	email := strings.TrimSpace(r.FormValue("email"))
-	password := r.FormValue("password")
+	username := strings.TrimSpace(r.FormValue(views.FieldUsername))
+	email := strings.TrimSpace(r.FormValue(views.FieldEmail))
+	password := r.FormValue(views.FieldPassword)
 	if !store.ValidSlug(username) {
 		fail(views.T(r.Context(), "reg.err.username"))
 		return
@@ -95,20 +97,17 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	// Multi-tenant registration always requires a valid, verifiable email —
 	// it is the account-recovery and notification channel.
 	if !validEmail(email) {
-		fail("A valid email address is required.")
+		fail(views.T(r.Context(), "flash.emailreq"))
 		return
 	}
-	if len(password) < 8 {
-		fail(views.T(r.Context(), "flash.pwshort"))
-		return
-	}
-	if len(password) > 72 {
-		fail(views.T(r.Context(), "flash.pwlong"))
+	if err := store.ValidPassword(password); err != nil {
+		msg, _ := refusal(r.Context(), err)
+		fail(msg)
 		return
 	}
 
 	var plan *store.Plan
-	pid, _ := strconv.ParseInt(r.FormValue("plan"), 10, 64)
+	pid, _ := strconv.ParseInt(r.FormValue(views.FieldPlan), 10, 64)
 	if pid == 0 {
 		pid = s.defaultPlan() // the instance's rule for "no plan named"
 	}
@@ -124,7 +123,7 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	orgName := strings.TrimSpace(r.FormValue("org"))
+	orgName := strings.TrimSpace(r.FormValue(views.FieldOrg))
 	if orgName != "" {
 		if plan == nil || !plan.OrgsAllowed {
 			fail(views.T(r.Context(), "reg.err.noorgs"))
@@ -134,10 +133,6 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 			fail(views.T(r.Context(), "reg.err.orgname"))
 			return
 		}
-		if _, err := s.db.GetAccount(orgName); err == nil {
-			fail(views.T(r.Context(), "flash.nametaken"))
-			return
-		}
 	}
 
 	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
@@ -145,13 +140,15 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		uiError(w, r, err)
 		return
 	}
-	var u *store.User
+	signup := store.Signup{Name: username, Email: email, PassHash: string(hash), Status: store.StatusActive, Org: orgName}
 	if s.requireApproval() {
-		u, err = s.db.CreatePendingUser(username, email, string(hash))
-	} else {
-		u, err = s.db.CreateUser(username, email, string(hash), "user")
+		signup.Status = store.StatusPending
 	}
-	if errors.Is(err, store.ErrNameTaken) {
+	if plan != nil {
+		signup.PlanID = plan.ID
+	}
+	u, err := s.db.SignUp(signup)
+	if errors.Is(err, store.ErrNameTaken) || errors.Is(err, store.ErrSlugReserved) {
 		fail(views.T(r.Context(), "flash.nametaken"))
 		return
 	}
@@ -163,28 +160,14 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		fail(views.T(r.Context(), "reg.err.failed"))
 		return
 	}
-	// Plan lands on the personal account (and the org, if any).
-	if personal, err := s.db.GetAccount(username); err == nil && plan != nil {
-		_ = s.db.SetAccountPlan(personal.ID, plan.ID)
-	}
-	if orgName != "" {
-		if org, err := s.db.EnsureAccount(orgName, "org"); err == nil {
-			if plan != nil {
-				_ = s.db.SetAccountPlan(org.ID, plan.ID)
-			}
-			_ = s.db.MakeOwner(org.ID, u.ID)
-		}
-	}
-
-	if u.Status == "pending" {
+	if u.Status == store.StatusPending {
 		s.mailUser(u, views.T(r.Context(), "mail.pendingsub"),
 			views.Tf(r.Context(), "mail.pendingbody", u.Name, s.cfg.BaseURL))
 		s.mailAdmins(func(ctx context.Context) (string, string) {
 			return views.T(ctx, "mail.adminsub"),
 				views.Tf(ctx, "mail.adminbody", u.Name, s.cfg.BaseURL)
 		})
-		views.Login(false, s.hasPasskeys(), s.registrationOpen(),
-			views.Flash{Msg: views.T(r.Context(), "flash.regpending"), OK: true}).Render(r.Context(), w)
+		s.renderLogin(w, r, false, views.Flash{Msg: views.T(r.Context(), "flash.regpending"), OK: true})
 		return
 	}
 	s.mailUser(u, views.Tf(r.Context(), "mail.welcomesub", s.cfg.BaseURL),
@@ -219,16 +202,16 @@ func planFromForm(r *http.Request) store.Plan {
 		}
 		return n
 	}
-	storageBytes, _ := formBytes(r, "plan_storage")
-	retention, _ := formSeconds(r, "plan_retention")
+	storageBytes, _ := formBytes(r, views.FieldPlanStorage)
+	retention, _ := formSeconds(r, views.FieldPlanRetention)
 	return store.Plan{
-		Name:         strings.TrimSpace(r.FormValue("name")),
+		Name:         strings.TrimSpace(r.FormValue(views.FieldName)),
 		MaxCaches:    geti("max_caches"),
 		MaxMembers:   geti("max_members"),
 		MaxStorage:   storageBytes,
 		MaxRetention: retention,
-		OrgsAllowed:  r.FormValue("orgs_allowed") != "",
-		Public:       r.FormValue("public") != "",
+		OrgsAllowed:  r.FormValue(views.FieldOrgsAllowed) != "",
+		Public:       r.FormValue(views.FieldPublic) != "",
 	}
 }
 
@@ -242,7 +225,7 @@ func (s *Server) handleCreatePlan(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if _, err := s.db.CreatePlan(&p); err != nil {
-		s.flashStore(w, r, "/admin/settings", err)
+		s.flashStore(w, r, views.RouteSettings, err)
 		return
 	}
 	s.instanceFlash(w, r, views.Tf(r.Context(), "flash.plancreated", p.Name))
@@ -252,7 +235,7 @@ func (s *Server) handleEditPlan(w http.ResponseWriter, r *http.Request) {
 	if !s.requireAdmin(w, r) {
 		return
 	}
-	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	id, _ := strconv.ParseInt(r.PathValue(api.ParamID), 10, 64)
 	cur, err := s.db.GetPlan(id)
 	if errors.Is(err, store.ErrNotFound) {
 		s.notFound(w, r)
@@ -278,9 +261,9 @@ func (s *Server) handleDeletePlan(w http.ResponseWriter, r *http.Request) {
 	if !s.requireAdmin(w, r) {
 		return
 	}
-	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	id, _ := strconv.ParseInt(r.PathValue(api.ParamID), 10, 64)
 	if err := s.db.DeletePlan(id); err != nil {
-		s.flashStore(w, r, "/admin/settings", err)
+		s.flashStore(w, r, views.RouteSettings, err)
 		return
 	}
 	s.instanceFlash(w, r, views.T(r.Context(), "flash.plandeleted"))
@@ -294,7 +277,7 @@ func (s *Server) handleApproveUser(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if err := s.db.SetUserStatus(u.ID, "active"); err != nil {
+	if err := s.db.SetUserStatus(u.ID, store.StatusActive); err != nil {
 		uiError(w, r, err)
 		return
 	}
@@ -330,6 +313,8 @@ func (s *Server) userCanCreateOrg(u *store.User) bool {
 
 // handleUserCreateOrg lets a plan-entitled user mint an organization they
 // administer. The org inherits the creator's plan.
+const noPlan = 0
+
 func (s *Server) handleUserCreateOrg(w http.ResponseWriter, r *http.Request) {
 	u := s.requireUser(w, r)
 	if u == nil {
@@ -339,89 +324,19 @@ func (s *Server) handleUserCreateOrg(w http.ResponseWriter, r *http.Request) {
 		uiFail(w, r, http.StatusForbidden, views.T(r.Context(), "err.noorgs"), nil)
 		return
 	}
-	name := strings.TrimSpace(r.FormValue("name"))
-	if !store.ValidSlug(name) {
-		s.orgsFlash(w, r, views.T(r.Context(), "flash.badorgname"))
-		return
-	}
-	if _, err := s.db.GetAccount(name); err == nil {
-		s.orgsFlash(w, r, views.T(r.Context(), "flash.nametaken"))
-		return
-	}
-	org, err := s.db.EnsureAccount(name, "org")
-	if errors.Is(err, store.ErrSlugReserved) {
-		s.orgsFlash(w, r, views.T(r.Context(), "flash.nametaken"))
-		return
-	}
-	if err != nil {
-		uiError(w, r, err)
-		return
-	}
+	name := strings.TrimSpace(r.FormValue(views.FieldName))
+	var planID int64 = noPlan
 	if !u.Superadmin() {
-		if personal, err := s.db.GetAccount(u.Name); err == nil && personal.PlanID != 0 {
-			_ = s.db.SetAccountPlan(org.ID, personal.PlanID)
+		personal, err := s.db.GetAccount(u.Name)
+		if err != nil {
+			uiError(w, r, err)
+			return
 		}
+		planID = personal.PlanID
 	}
-	if err := s.db.MakeOwner(org.ID, u.ID); err != nil {
-		uiError(w, r, err)
+	if _, err := s.db.CreateOrg(name, u.ID, planID); err != nil {
+		s.flashStore(w, r, views.RouteOrgs, err)
 		return
 	}
 	s.orgsFlash(w, r, views.Tf(r.Context(), "flash.orgcreated", name))
-}
-
-// ---- plan limit enforcement (create-time checks) ----
-
-// checkCacheQuota returns an error when the account's plan caps caches and
-// the cap is reached.
-func (s *Server) checkCacheQuota(ctx context.Context, acc *store.Account) error {
-	plan, err := s.db.AccountPlan(acc)
-	if err != nil || plan == nil || plan.MaxCaches == 0 {
-		return err
-	}
-	caches, err := s.db.ListAccountCaches(acc.ID)
-	if err != nil {
-		return err
-	}
-	if int64(len(caches)) >= plan.MaxCaches {
-		return errors.New(views.Tf(ctx, "quota.caches", plan.Name, plan.MaxCaches))
-	}
-	return nil
-}
-
-// checkStorageQuota rejects pushes once an account's plan storage cap is
-// reached. Logical bytes (summed NarSize) are the quota currency; pulls keep
-// working — over-quota accounts go read-only, data is never auto-deleted.
-func (s *Server) checkStorageQuota(ctx context.Context, c *store.Cache) error {
-	acc, err := s.db.GetAccountByID(c.AccountID)
-	if err != nil {
-		return nil // account lookup failing must not block pushes
-	}
-	plan, err := s.db.AccountPlan(acc)
-	if err != nil || plan == nil || plan.MaxStorage == 0 {
-		return nil
-	}
-	used, err := s.db.AccountLogicalBytes(acc.ID)
-	if err != nil {
-		return nil
-	}
-	if used >= plan.MaxStorage {
-		return errors.New(views.Tf(ctx, "quota.storage", humanBytes(used), humanBytes(plan.MaxStorage), plan.Name))
-	}
-	return nil
-}
-
-// checkMemberQuota is the same gate for org membership.
-func (s *Server) checkMemberQuota(ctx context.Context, acc *store.Account) error {
-	plan, err := s.db.AccountPlan(acc)
-	if err != nil || plan == nil || plan.MaxMembers == 0 {
-		return err
-	}
-	members, err := s.db.ListMembers(acc.ID)
-	if err != nil {
-		return err
-	}
-	if int64(len(members)) >= plan.MaxMembers {
-		return errors.New(views.Tf(ctx, "quota.members", plan.Name, plan.MaxMembers))
-	}
-	return nil
 }

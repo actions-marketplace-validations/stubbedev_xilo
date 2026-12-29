@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -13,11 +14,12 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"testing/iotest"
 
 	"github.com/aws/smithy-go"
-
+	"github.com/stubbedev/xilo/internal/api"
 	"github.com/stubbedev/xilo/internal/config"
 )
 
@@ -179,13 +181,15 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			case f.objs[o.Key] == nil:
 				// stricter than AWS quiet mode: report missing keys so the
 				// client's NoSuchKey tolerance is exercised
-				res.WriteString(`<Error><Key>` + o.Key + `</Key><Code>NoSuchKey</Code><Message>missing</Message></Error>`)
+				res.WriteString(`<Error><Key>`)
+				res.WriteString(o.Key)
+				res.WriteString(`</Key><Code>NoSuchKey</Code><Message>missing</Message></Error>`)
 			default:
 				delete(f.objs, o.Key)
 			}
 		}
 		res.WriteString(`</DeleteResult>`)
-		w.Header().Set("Content-Type", "application/xml")
+		w.Header().Set(api.HeaderContentType, "application/xml")
 		io.WriteString(w, res.String())
 	case http.MethodPut:
 		b, _ := io.ReadAll(r.Body)
@@ -193,7 +197,7 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case http.MethodGet:
 		b, ok := f.objs[key]
 		if !ok {
-			w.Header().Set("Content-Type", "application/xml")
+			w.Header().Set(api.HeaderContentType, "application/xml")
 			w.WriteHeader(http.StatusNotFound)
 			io.WriteString(w, `<?xml version="1.0"?><Error><Code>NoSuchKey</Code><Message>missing</Message></Error>`)
 			return
@@ -365,5 +369,25 @@ func TestIsNotFound(t *testing.T) {
 		if got := isNotFound(c.err); got != c.want {
 			t.Errorf("isNotFound(%v) = %v, want %v", c.err, got, c.want)
 		}
+	}
+}
+
+func TestLocalFailedPutLeavesNoTempFile(t *testing.T) {
+	root := t.TempDir()
+	l, err := NewLocal(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	full := fmt.Errorf("write: %w", syscall.ENOSPC)
+	err = l.Put(context.Background(), ChunkKey("abcdef"), iotest.ErrReader(full))
+	if !errors.Is(err, syscall.ENOSPC) {
+		t.Fatalf("err = %v, want ENOSPC to reach the caller", err)
+	}
+	leftovers, err := filepath.Glob(filepath.Join(root, "chunk", "ab", ".tmp-*"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(leftovers) != 0 {
+		t.Fatalf("failed Put left %v behind", leftovers)
 	}
 }

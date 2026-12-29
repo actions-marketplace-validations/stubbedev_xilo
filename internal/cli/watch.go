@@ -1,31 +1,67 @@
-//go:build linux
-
 package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
+	"os/signal"
 	"strings"
 	"syscall"
-	"unsafe"
+	"time"
 
 	"github.com/spf13/cobra"
 
+	"github.com/stubbedev/xilo/internal/narinfo"
 	"github.com/stubbedev/xilo/internal/push"
 )
 
-// watchCmd auto-pushes newly-built store paths. Mirrors `attic watch-store`:
-// Nix drops a `.lock` file in /nix/store while realising a path and removes it
-// when the path becomes valid, so we watch for lock-file deletions. Uses the
-// stdlib inotify syscalls directly — no external dependency.
+func abortOnSecondSignal(stopCtx context.Context) (context.Context, context.CancelFunc) {
+	abortCtx, abort := context.WithCancelCause(context.WithoutCancel(stopCtx))
+	sigs := make(chan os.Signal, 2)
+	signal.Notify(sigs, os.Interrupt, syscall.SIGTERM)
+	seen := 0
+	if stopCtx.Err() != nil {
+		seen = 1
+	}
+	go func() {
+		defer signal.Stop(sigs)
+		for {
+			select {
+			case <-sigs:
+				seen++
+				if seen == 1 {
+					fmt.Fprintln(os.Stderr, "xilo watch: stopping; pushing what is queued (signal again to abort)")
+					continue
+				}
+				abort(errors.New("aborted by a second signal"))
+				return
+			case <-abortCtx.Done():
+				return
+			}
+		}
+	}()
+	return abortCtx, func() { abort(context.Canceled) }
+}
+
 func watchCmd() *cobra.Command {
 	var url, token, storeDir string
+	var catchUpOn bool
 	c := &cobra.Command{
 		Use:   "watch <account>/<cache>",
-		Short: "Watch the Nix store and auto-push newly-built paths (Linux)",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
+		Short: "Watch the Nix store and auto-push newly-built paths (Linux, macOS, FreeBSD)",
+		Long: `Watch the Nix store and push every path that becomes valid while the watcher runs.
+
+With --catch-up the watcher also pushes what became valid while it was stopped:
+it keeps a checkpoint per server, cache and store under xilo's cache directory,
+and on start pushes every store path registered since that checkpoint before
+carrying on. The checkpoint only moves forward once everything found up to it
+has been pushed, so paths from a failed or interrupted run are retried by the
+next one. The first run with --catch-up has no checkpoint: it starts one and
+pushes nothing built before it, so turning the flag on never uploads the whole
+store.`,
+		Args: cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) (err error) {
 			url, token = resolveServer(url, token)
 			if url == "" {
 				return errNoServer
@@ -36,81 +72,44 @@ func watchCmd() *cobra.Command {
 			}
 			cl := push.NewClient(url, cache, token, 0)
 			cl.Quiet = true
-			fmt.Printf("watching %s → pushing to %s\n", storeDir, cache)
-
-			// Decouple pushing from the inotify read loop: a buffered queue +
-			// worker keeps draining the fd so a build burst can't overflow the
-			// kernel event queue and drop store paths.
-			queue := make(chan string, 1024)
-			go func() {
-				for path := range queue {
-					if err := cl.Push(cmd.Context(), []string{path}); err != nil {
-						fmt.Fprintf(os.Stderr, "push %s: %v\n", path, err)
-					}
+			pushCtx, abort := abortOnSecondSignal(cmd.Context())
+			defer abort()
+			roots, err := push.NewGCRoots()
+			if err != nil {
+				return err
+			}
+			defer func() { err = errors.Join(err, roots.Close()) }()
+			var resume resumer = liveOnly{}
+			if catchUpOn {
+				checkpoint, err := openCheckpoint(url, cache, storeDir)
+				if err != nil {
+					return err
 				}
-			}()
-
-			return watchStore(cmd.Context(), storeDir, func(path string) {
-				select {
-				case queue <- path:
-				default:
-					fmt.Fprintf(os.Stderr, "watch: queue full, dropping %s\n", path)
-				}
-			})
+				resume = catchUp{storeDir: storeDir, checkpoint: checkpoint, list: listStore, now: time.Now, log: os.Stderr}
+			}
+			w := storeWatch{storeDir: storeDir, watch: watchStore, roots: roots, push: cl.Push, resume: resume, watching: func() {
+				fmt.Printf("watching %s → pushing to %s\n", storeDir, cache)
+			}}
+			return w.run(cmd.Context(), pushCtx)
 		},
 	}
 	c.Flags().StringVar(&url, "url", "", "server base URL (env XILO_URL / saved login)")
 	c.Flags().StringVar(&token, "token", "", "push token (env XILO_TOKEN / saved login)")
-	c.Flags().StringVar(&storeDir, "store", "/nix/store", "Nix store directory to watch")
+	c.Flags().StringVar(&storeDir, "store", narinfo.StoreDir, "Nix store directory to watch")
+	c.Flags().BoolVar(&catchUpOn, "catch-up", false, "also push store paths registered since the last checkpoint, i.e. while the watcher was stopped")
 	return c
 }
 
-func watchStore(ctx context.Context, storeDir string, onValid func(path string)) error {
-	fd, err := syscall.InotifyInit1(syscall.IN_CLOEXEC)
-	if err != nil {
-		return fmt.Errorf("inotify_init: %w", err)
-	}
-	defer syscall.Close(fd)
-	// Watch for the removal of lock files (a store path becoming valid).
-	if _, err := syscall.InotifyAddWatch(fd, storeDir, syscall.IN_DELETE); err != nil {
-		return fmt.Errorf("inotify_add_watch %s: %w", storeDir, err)
-	}
+const (
+	lockSuffix      = ".lock"
+	buildRootSuffix = ".drv.chroot" // where Nix sandboxes a running build
+)
 
-	go func() { <-ctx.Done(); syscall.Close(fd) }()
-
-	buf := make([]byte, 64*1024)
-	for {
-		n, err := syscall.Read(fd, buf)
-		if err != nil {
-			if ctx.Err() != nil {
-				return nil
-			}
-			return err
-		}
-		for off := 0; off+syscall.SizeofInotifyEvent <= n; {
-			ev := (*syscall.InotifyEvent)(unsafe.Pointer(&buf[off]))
-			nameLen := int(ev.Len)
-			nameBytes := buf[off+syscall.SizeofInotifyEvent : off+syscall.SizeofInotifyEvent+nameLen]
-			name := strings.TrimRight(string(nameBytes), "\x00")
-			if path, ok := lockToStorePath(storeDir, name); ok {
-				onValid(path)
-			}
-			off += syscall.SizeofInotifyEvent + nameLen
-		}
-	}
-}
-
-// lockToStorePath turns "<hash>-<name>.drv.lock" style lock file names into the
-// store path they guard, filtering out .drv and -source paths (as attic does).
-func lockToStorePath(storeDir, name string) (string, bool) {
-	base, ok := strings.CutSuffix(name, ".lock")
-	if !ok {
+func storePath(storeDir, base string) (string, bool) {
+	if !narinfo.ValidStoreName(base) {
 		return "", false
 	}
-	if strings.HasSuffix(base, ".drv") || strings.HasSuffix(base, "-source") {
-		return "", false
-	}
-	if base == "" || strings.HasPrefix(base, ".") {
+	if strings.HasSuffix(base, ".drv") || strings.HasSuffix(base, buildRootSuffix) || strings.HasSuffix(base, "-source") {
 		return "", false
 	}
 	return storeDir + "/" + base, true

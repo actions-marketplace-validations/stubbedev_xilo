@@ -1,6 +1,9 @@
 package views
 
 import (
+	"github.com/stubbedev/xilo/internal/api"
+	"strings"
+
 	"github.com/stubbedev/xilo/internal/narinfo"
 	"github.com/stubbedev/xilo/internal/store"
 
@@ -28,9 +31,9 @@ type PathData struct {
 
 templ PathDetail(d PathData) {
 	{{ _, name := pathParts(d.Path.StorePath) }}
-	{{ narinfoURL := d.BaseURL + "/c/" + d.Cache.Ref() + "/" + narinfo.StoreHash(d.Path.StorePath) + ".narinfo" }}
+	{{ narinfoURL := api.CacheURL(d.BaseURL, d.Cache.Ref()) + "/" + narinfo.StoreHash(d.Path.StorePath) + narinfo.NarinfoSuffix }}
 	@Layout(name, "caches", d.Nav, Flash{}) {
-		@Crumbs(Crumb{T(ctx, "nav.caches"), "/admin"}, Crumb{d.Cache.Ref(), "/admin/cache/" + d.Cache.Ref()}, Crumb{name, ""})
+		@Crumbs(Crumb{T(ctx, "nav.caches"), RouteAdmin}, Crumb{d.Cache.Ref(), CacheLink(RouteCache, d.Cache.Ref())}, Crumb{name, ""})
 		@PageHeaderCode(name, d.Path.StorePath) {
 			if d.Broken {
 				@WithTooltip(T(ctx, "path.brokenhint")) {
@@ -91,7 +94,7 @@ templ PathDetail(d PathData) {
 		@card.Card() {
 			@card.Content(card.ContentProps{Class: "py-2"}) {
 				@accordion.Accordion() {
-					@accordion.Item() {
+					@accordion.Item(accordion.ItemProps{Attributes: templ.Attributes{"open": d.ChunkPager.Page > 1}}) {
 						@accordion.Trigger(accordion.TriggerProps{Class: "hover:no-underline"}) {
 							<span class="flex items-center gap-2">
 								<span>{ T(ctx, "path.chunks") }</span>
@@ -102,6 +105,7 @@ templ PathDetail(d PathData) {
 							</span>
 						}
 						@accordion.Content() {
+							<div id={ strings.TrimPrefix(d.ChunkPager.Target, "#") }>
 							@ListBox() {
 								@table.Table(table.Props{Class: "table-fixed"}) {
 									@table.Header() {
@@ -137,6 +141,7 @@ templ PathDetail(d PathData) {
 								}
 							}
 							@PagerNav(d.ChunkPager)
+							</div>
 						}
 					}
 				}

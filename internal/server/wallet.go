@@ -36,6 +36,9 @@ func walletIDs(r *http.Request) []string {
 		if id != "" {
 			out = append(out, id)
 		}
+		if len(out) == maxWallet {
+			break
+		}
 	}
 	return out
 }
@@ -43,7 +46,10 @@ func walletIDs(r *http.Request) []string {
 // setWallet writes the wallet cookie (or clears it when empty).
 func (s *Server) setWallet(w http.ResponseWriter, ids []string) {
 	if len(ids) == 0 {
-		http.SetCookie(w, &http.Cookie{Name: walletCookie, Value: "", Path: "/", MaxAge: -1})
+		http.SetCookie(w, &http.Cookie{
+			Name: walletCookie, Value: "", Path: "/", MaxAge: -1,
+			HttpOnly: true, SameSite: http.SameSiteLaxMode, Secure: s.secureCookies(),
+		})
 		return
 	}
 	http.SetCookie(w, &http.Cookie{
@@ -137,21 +143,21 @@ func (s *Server) handleSwitchAccount(w http.ResponseWriter, r *http.Request) {
 	if s.requireUser(w, r) == nil {
 		return
 	}
-	uid, _ := strconv.ParseInt(r.FormValue("user"), 10, 64)
+	uid, _ := strconv.ParseInt(r.FormValue(views.FieldUser), 10, 64)
 	id, ok := s.sessionIDFor(r, uid)
 	if !ok {
-		http.Redirect(w, r, "/admin", http.StatusSeeOther)
+		http.Redirect(w, r, views.RouteAdmin, http.StatusSeeOther)
 		return
 	}
 	s.setSessionCookie(w, id)
 	// The viewing context belongs to the browser, not the person; activeContext
 	// re-checks membership for whoever is now signed in and falls back to their
 	// own default, so a stale slug cannot leak another account's name.
-	http.Redirect(w, r, "/admin", http.StatusSeeOther)
+	http.Redirect(w, r, views.RouteAdmin, http.StatusSeeOther)
 }
 
 // handleSignInPage renders the sign-in form to someone already signed in, so
 // they can add a second account without dropping the first.
 func (s *Server) handleSignInPage(w http.ResponseWriter, r *http.Request) {
-	views.Login(!s.db.UsersExist(), s.hasPasskeys(), s.registrationOpen(), views.Flash{}).Render(r.Context(), w)
+	s.renderLogin(w, r, !s.db.UsersExist(), views.Flash{})
 }

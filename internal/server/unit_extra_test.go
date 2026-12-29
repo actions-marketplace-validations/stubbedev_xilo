@@ -1,20 +1,29 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
+	"log"
+	"math/rand"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/klauspost/compress/zstd"
-
+	"github.com/stubbedev/xilo/internal/api"
 	"github.com/stubbedev/xilo/internal/config"
+	"github.com/stubbedev/xilo/internal/server/views"
+	"github.com/stubbedev/xilo/internal/storage"
 	"github.com/stubbedev/xilo/internal/store"
 )
 
@@ -38,7 +47,7 @@ func TestFormSeconds(t *testing.T) {
 		{"Inf", "d", 0, false},
 	}
 	for _, c := range cases {
-		r := httptest.NewRequest(http.MethodGet, "/?"+url.Values{"x_value": {c.value}, "x_unit": {c.unit}}.Encode(), nil)
+		r := httptest.NewRequest(http.MethodGet, "/?"+url.Values{"x" + views.SuffixValue: {c.value}, "x" + views.SuffixUnit: {c.unit}}.Encode(), nil)
 		got, ok := formSeconds(r, "x")
 		if got != c.want || ok != c.ok {
 			t.Errorf("formSeconds(%q,%q) = %d,%v want %d,%v", c.value, c.unit, got, ok, c.want, c.ok)
@@ -64,7 +73,7 @@ func TestFormBytes(t *testing.T) {
 		{"+Inf", "GiB", 0, false},
 	}
 	for _, c := range cases {
-		r := httptest.NewRequest(http.MethodGet, "/?"+url.Values{"x_value": {c.value}, "x_unit": {c.unit}}.Encode(), nil)
+		r := httptest.NewRequest(http.MethodGet, "/?"+url.Values{"x" + views.SuffixValue: {c.value}, "x" + views.SuffixUnit: {c.unit}}.Encode(), nil)
 		got, ok := formBytes(r, "x")
 		if got != c.want || ok != c.ok {
 			t.Errorf("formBytes(%q,%q) = %d,%v want %d,%v", c.value, c.unit, got, ok, c.want, c.ok)
@@ -131,9 +140,9 @@ func TestFuzzyMatch(t *testing.T) {
 
 func TestSortTokensAndParams(t *testing.T) {
 	toks := []store.Token{
-		{Name: "b", Perms: []string{"push"}, Caches: []string{"z"}, Expires: 0},
-		{Name: "a", Perms: []string{"pull"}, Caches: []string{"y"}, Expires: 100, Revoked: true},
-		{Name: "C", Perms: []string{"pull", "push"}, Caches: []string{"x"}, Expires: 50},
+		{Name: "b", Perms: []string{store.PermPush}, Caches: []string{"z"}, Expires: 0},
+		{Name: "a", Perms: []string{store.PermPull}, Caches: []string{"y"}, Expires: 100, Revoked: true},
+		{Name: "C", Perms: []string{store.PermPull, store.PermPush}, Caches: []string{"x"}, Expires: 50},
 	}
 	sortTokens(toks, "name", "asc")
 	if toks[0].Name != "a" || toks[1].Name != "b" || toks[2].Name != "C" {
@@ -190,11 +199,11 @@ func TestPageParams(t *testing.T) {
 }
 
 func TestMakePager(t *testing.T) {
-	p := makePager("/admin", map[string][]string{"q": {"x"}}, "g", 2, 5)
+	p := makePager(views.RouteAdmin, map[string][]string{"q": {"x"}}, "g", 2, 5)
 	if p.Prev == "" || p.Next == "" || !strings.Contains(p.Next, "g%5Bnumber%5D=3") || !strings.Contains(p.Prev, "q=x") {
 		t.Errorf("pager mid: %+v", p)
 	}
-	p = makePager("/admin", nil, "g", 1, 1)
+	p = makePager(views.RouteAdmin, nil, "g", 1, 1)
 	if p.Prev != "" || p.Next != "" {
 		t.Errorf("pager single page: %+v", p)
 	}
@@ -247,29 +256,28 @@ func TestSmallHelpers(t *testing.T) {
 			t.Errorf("zstdLevel(%q) = %v want %v", name, got, want)
 		}
 	}
-	// parseDur / parseDurSafe
-	if parseDur("") != 0 || parseDur("0") != 0 || parseDur("bogus") != 0 || parseDur("5m") != 5*time.Minute {
-		t.Error("parseDur table failed")
-	}
-	if parseDurSafe("", time.Hour) != 0 || parseDurSafe("bogus", time.Hour) != time.Hour || parseDurSafe("30m", time.Hour) != 30*time.Minute {
-		t.Error("parseDurSafe table failed")
-	}
 	// isCacheTraffic
 	for path, want := range map[string]bool{
-		"/":                        false,
-		"/admin":                   false,
-		"/admin/status":            false,
-		"/static/x.css":            false,
-		"/healthz":                 false,
-		"/metrics":                 false,
-		"/favicon.ico":             false,
-		"/c/default/c/nar/abc.nar": true,
-		"/c/default/c/api/config":  true,
+		"/":               false,
+		views.RouteAdmin:  false,
+		views.RouteStatus: false,
+		"/static/x.css":   false,
+		api.RouteHealth:   false,
+		api.RouteMetrics:  false,
+		"/favicon.ico":    false,
+		api.Link(api.RouteNar, "default", "c", "abc.nar"): true,
+		api.Link(api.RoutePushConfig, "default", "c"):     true,
 	} {
 		if got := isCacheTraffic(path); got != want {
 			t.Errorf("isCacheTraffic(%q) = %v want %v", path, got, want)
 		}
 	}
+}
+
+func serveRecovering(h http.Handler, w http.ResponseWriter, r *http.Request) (rec any) {
+	defer func() { rec = recover() }()
+	h.ServeHTTP(w, r)
+	return nil
 }
 
 func TestMiddlewarePanicAndLogging(t *testing.T) {
@@ -280,19 +288,22 @@ func TestMiddlewarePanicAndLogging(t *testing.T) {
 		panic("boom")
 	}))
 	rr := httptest.NewRecorder()
-	h.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/c/default/c/nar/x.nar", nil))
+	h.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, api.Link(api.RouteNar, "default", "c", "x.nar"), nil))
 	if rr.Code != 500 {
 		t.Fatalf("panic → %d want 500", rr.Code)
 	}
 
-	// panic after a write → response stays as written
+	// panic after a write → the response is aborted, never finished cleanly
 	h = s.middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusCreated)
 		w.Write([]byte("partial"))
 		panic("late boom")
 	}))
 	rr = httptest.NewRecorder()
-	h.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/c/default/c/nar/x.nar", nil))
+	rec := serveRecovering(h, rr, httptest.NewRequest(http.MethodGet, api.Link(api.RouteNar, "default", "c", "x.nar"), nil))
+	if err, _ := rec.(error); !errors.Is(err, http.ErrAbortHandler) {
+		t.Fatalf("late panic propagated %v, want http.ErrAbortHandler", rec)
+	}
 	if rr.Code != 201 || rr.Body.String() != "partial" {
 		t.Fatalf("late panic → %d %q", rr.Code, rr.Body.String())
 	}
@@ -301,9 +312,9 @@ func TestMiddlewarePanicAndLogging(t *testing.T) {
 	// count as neither
 	before, beforePush := s.metrics.reqTotal.Load(), s.metrics.pushReq.Load()
 	ok := s.middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("hi")) }))
-	ok.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/c/default/c/nix-cache-info", nil))
-	ok.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/c/default/c/api/config", nil))
-	ok.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/admin", nil))
+	ok.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, api.Link(api.RouteCacheInfo, "default", "c"), nil))
+	ok.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, api.Link(api.RoutePushConfig, "default", "c"), nil))
+	ok.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, views.RouteAdmin, nil))
 	ok.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/robots.txt", nil))
 	if got := s.metrics.reqTotal.Load(); got != before+1 {
 		t.Fatalf("reqTotal delta = %d want 1", got-before)
@@ -311,6 +322,182 @@ func TestMiddlewarePanicAndLogging(t *testing.T) {
 	if got := s.metrics.pushReq.Load(); got != beforePush+1 {
 		t.Fatalf("pushReq delta = %d want 1", got-beforePush)
 	}
+}
+
+// lockedBuffer is a bytes.Buffer safe for concurrent use, as os.Stderr is: the
+// standard logger and a lineBuffer write it under locks of their own.
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestRequestLogStreams(t *testing.T) {
+	var stdout bytes.Buffer
+	var stderr lockedBuffer
+	prevReqLog, prevOut := reqLog, log.Writer()
+	reqLog = newRequestLog(&stdout, &stderr)
+	log.SetOutput(&stderr)
+	t.Cleanup(func() { reqLog = prevReqLog; log.SetOutput(prevOut) })
+
+	for _, logging := range []string{"full", "quiet"} {
+		s, _, _ := newTestServerCfg(t, func(c *config.Config) { c.Logging = logging })
+		hit := func(path string, h http.HandlerFunc) {
+			serveRecovering(s.middleware(h), httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/c/default/c/"+logging+"-"+path, nil))
+		}
+		status := func(code int) http.HandlerFunc {
+			return func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(code) }
+		}
+		hit("ok", status(http.StatusOK))
+		hit("redirect", status(http.StatusFound))
+		hit("missing", status(http.StatusNotFound))
+		hit("failed", status(http.StatusInternalServerError))
+		hit("panic", func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusCreated)
+			panic("late boom")
+		})
+	}
+
+	if !strings.Contains(stderr.String(), "full-failed ") || !strings.Contains(stderr.String(), "full-panic ") {
+		t.Errorf("a 5xx or a panic waited for a flush\nstderr: %s", &stderr)
+	}
+	if missing, failed := strings.Index(stderr.String(), "full-missing "), strings.Index(stderr.String(), "full-failed "); missing < 0 || missing > failed {
+		t.Errorf("the 404 before a 500 is not ahead of it on stderr\nstderr: %s", &stderr)
+	}
+	reqLog.flush()
+
+	for path, want := range map[string]string{
+		"full-ok":       "stdout",
+		"full-redirect": "stdout",
+		"full-missing":  "stderr",
+		"full-failed":   "stderr",
+		"full-panic":    "stderr",
+		"quiet-ok":      "",
+		"quiet-missing": "stderr",
+		"quiet-failed":  "stderr",
+		"quiet-panic":   "stderr",
+	} {
+		got := ""
+		switch {
+		case strings.Contains(stdout.String(), path+" "):
+			got = "stdout"
+		case strings.Contains(stderr.String(), path+" "):
+			got = "stderr"
+		}
+		if got != want || (strings.Contains(stdout.String(), path+" ") && strings.Contains(stderr.String(), path+" ")) {
+			t.Errorf("%s logged to %q want %q\nstdout: %s\nstderr: %s", path, got, want, &stdout, &stderr)
+		}
+	}
+}
+
+func TestRequestLogCollectsHealthyLines(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	l := requestLog{
+		out:  &lineBuffer{w: &stdout, every: time.Hour},
+		errs: &lineBuffer{w: &stderr, every: time.Hour},
+	}
+	l.request(http.MethodGet, "/ok", 200, 0, false, false)
+	l.request(http.MethodGet, "/missing", 404, 0, false, false)
+	if stdout.Len() != 0 || stderr.Len() != 0 {
+		t.Fatalf("lines written before a flush\nstdout: %s\nstderr: %s", &stdout, &stderr)
+	}
+	l.request(http.MethodGet, "/failed", 500, 0, false, false)
+	if got, want := stderr.String(), "GET /missing 404 0s\nGET /failed 500 0s\n"; got != want {
+		t.Fatalf("stderr after a 500 = %q want %q", got, want)
+	}
+	if stdout.Len() != 0 {
+		t.Fatalf("a 500 flushed stdout: %s", &stdout)
+	}
+	l.flush()
+	if got, want := stdout.String(), "GET /ok 200 0s\n"; got != want {
+		t.Fatalf("stdout after a flush = %q want %q", got, want)
+	}
+
+	var full bytes.Buffer
+	b := &lineBuffer{w: &full, every: time.Hour}
+	for full.Len() == 0 {
+		b.request(http.MethodGet, "/a-path-long-enough-to-fill-the-buffer-in-few-lines", 200, 0, false)
+	}
+	if full.Len() < logFlushBytes {
+		t.Fatalf("buffer flushed at %d bytes, before reaching %d", full.Len(), logFlushBytes)
+	}
+}
+
+func TestRequestLineFormat(t *testing.T) {
+	for _, d := range []time.Duration{
+		0,
+		time.Microsecond,
+		time.Millisecond,
+		time.Millisecond + 500*time.Microsecond,
+		17 * time.Millisecond,
+		time.Second,
+		time.Second + time.Millisecond,
+		time.Second + 50*time.Millisecond,
+		59 * time.Second,
+		time.Minute + 1500*time.Millisecond,
+		10 * time.Minute,
+		time.Hour + time.Second + 5*time.Millisecond,
+		2540400 * time.Hour,
+	} {
+		want := "GET /x 200 " + d.Round(time.Millisecond).String() + "\n"
+		if got := string(appendRequestLine(nil, http.MethodGet, "/x", 200, d)); got != want {
+			t.Errorf("d=%v: got %q want %q", d, got, want)
+		}
+	}
+	rng := rand.New(rand.NewSource(1))
+	for range 10000 {
+		d := time.Duration(rng.Int63n(int64(48 * time.Hour)))
+		want := "POST /p 404 " + d.Round(time.Millisecond).String() + "\n"
+		if got := string(appendRequestLine(nil, http.MethodPost, "/p", 404, d)); got != want {
+			t.Fatalf("d=%v: got %q want %q", d, got, want)
+		}
+	}
+}
+
+func TestRequestLogAllocations(t *testing.T) {
+	l := newRequestLog(io.Discard, io.Discard)
+	run := func() {
+		l.request(http.MethodGet, "/c/a/c/nix/store/0aaaa-hello-2.12.1.drv", 200, 3*time.Millisecond, false, false)
+		l.request(http.MethodPost, views.RouteOrgs, 500, time.Second+time.Millisecond, false, true)
+	}
+	run()
+	run()
+	// The old log.Printf line allocated on every request, so only a per-line
+	// regression may fail here. A stray alloc from a goroutine an earlier test
+	// left behind can land in the measured window, which -race builds count
+	// too; a thousand pairs amortize it below the bar.
+	if n := testing.AllocsPerRun(1000, run); n > 1.5 {
+		t.Errorf("allocs per request pair = %v, want below 1.5", n)
+	}
+}
+
+func BenchmarkRequestLog(b *testing.B) {
+	line := "/c/a/c/nix/store/0aaaa-hello-2.12.1.drv"
+	b.Run("sink", func(b *testing.B) {
+		l := newRequestLog(io.Discard, io.Discard)
+		b.ReportAllocs()
+		for b.Loop() {
+			l.request(http.MethodGet, line, 200, 3*time.Millisecond, false, false)
+		}
+	})
+	b.Run("log", func(b *testing.B) {
+		l := log.New(io.Discard, "", log.LstdFlags)
+		b.ReportAllocs()
+		for b.Loop() {
+			l.Printf("%s %s %d %s", http.MethodGet, line, 200, 3*time.Millisecond)
+		}
+	})
 }
 
 func TestRunContextShutdown(t *testing.T) {
@@ -341,7 +528,7 @@ func TestEachOrdered(t *testing.T) {
 
 	for _, ahead := range []int{0, 1, 3, 100} {
 		var got []string
-		err := eachOrdered(context.Background(), mkRefs(7), ahead, fetch, func(b []byte) error {
+		err := eachOrdered(context.Background(), mkRefs(7), window{depth: ahead}, fetch, func(b []byte) error {
 			got = append(got, string(b))
 			return nil
 		})
@@ -367,7 +554,7 @@ func TestEachOrdered(t *testing.T) {
 		return []byte(ref.Key), nil
 	}
 	var seen int
-	err := eachOrdered(context.Background(), mkRefs(7), 2, failFetch, func(b []byte) error {
+	err := eachOrdered(context.Background(), mkRefs(7), window{depth: 2}, failFetch, func(b []byte) error {
 		seen++
 		return nil
 	})
@@ -377,13 +564,13 @@ func TestEachOrdered(t *testing.T) {
 
 	// consumer error propagates
 	sink := errors.New("consumer refused")
-	err = eachOrdered(context.Background(), mkRefs(3), 2, fetch, func([]byte) error { return sink })
+	err = eachOrdered(context.Background(), mkRefs(3), window{depth: 2}, fetch, func([]byte) error { return sink })
 	if !errors.Is(err, sink) {
 		t.Fatalf("consumer error: %v", err)
 	}
 
 	// empty refs: no calls, no error
-	if err := eachOrdered(context.Background(), nil, 4, fetch, func([]byte) error {
+	if err := eachOrdered(context.Background(), nil, window{depth: 4}, fetch, func([]byte) error {
 		t.Fatal("fn called for empty refs")
 		return nil
 	}); err != nil {
@@ -433,29 +620,143 @@ func TestReadAllInto(t *testing.T) {
 	}
 }
 
-func TestReadAhead(t *testing.T) {
-	// Local backend: shallow fixed window (no GET latency to hide).
-	s, _, _ := newTestServerCfg(t, func(cfg *config.Config) { cfg.Parallelism = 16 })
-	if s.readAhead() != 4 {
-		t.Errorf("local readAhead = %d want 4", s.readAhead())
+func TestEachOrderedBorrowsOnlyWhatIsFree(t *testing.T) {
+	refs := make([]store.ChunkRef, 40)
+	inFlight := func(w window) int {
+		t.Helper()
+		var now, peak atomic.Int64
+		release := make(chan struct{})
+		fetch := func(context.Context, store.ChunkRef) ([]byte, error) {
+			if n := now.Add(1); n > peak.Load() {
+				peak.Store(n)
+			}
+			<-release
+			return nil, nil
+		}
+		done := make(chan error, 1)
+		go func() {
+			done <- eachOrdered(context.Background(), refs, w, fetch, func([]byte) error {
+				now.Add(-1)
+				return nil
+			})
+		}()
+		for now.Load() < int64(w.depth) {
+			runtime.Gosched()
+		}
+		time.Sleep(20 * time.Millisecond)
+		filled := int(now.Load())
+		close(release)
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		return filled
 	}
-	// S3: deep window scaled to parallelism, floor 4. (Client construction
-	// needs endpoint+bucket but performs no network I/O.)
-	s3cfg := func(par int) func(*config.Config) {
-		return func(cfg *config.Config) {
-			cfg.Storage.Backend = "s3"
-			cfg.Storage.S3.Endpoint = "s3.invalid"
-			cfg.Storage.S3.Bucket = "b"
-			cfg.Parallelism = par
+
+	shared := make(chan struct{}, 5)
+	if got := inFlight(window{depth: 2, extra: 3, shared: shared}); got != 5 {
+		t.Errorf("in flight with 3 to borrow = %d want 5", got)
+	}
+	if len(shared) != 0 {
+		t.Errorf("%d borrowed slots not given back", len(shared))
+	}
+	if got := inFlight(window{depth: 2, extra: 10, shared: shared}); got != 7 {
+		t.Errorf("in flight with all 5 shared slots free = %d want 7", got)
+	}
+	for range cap(shared) {
+		shared <- struct{}{}
+	}
+	if got := inFlight(window{depth: 2, extra: 3, shared: shared}); got != 2 {
+		t.Errorf("in flight with nothing free = %d want its own 2", got)
+	}
+	if len(shared) != cap(shared) {
+		t.Errorf("a stream that borrowed nothing took %d slots back", cap(shared)-len(shared))
+	}
+}
+
+// networkRoot is a local backend standing on a network mount: it serves
+// files like any local root but reports itself latency-bound, as NewLocal
+// does for a CIFS or NFS root. It counts how chunks were read.
+type networkRoot struct {
+	*storage.Local
+	gets, opens atomic.Int64
+}
+
+func (n *networkRoot) LatencyBound() bool { return true }
+
+func (n *networkRoot) Get(ctx context.Context, key string) (io.ReadCloser, error) {
+	n.gets.Add(1)
+	return n.Local.Get(ctx, key)
+}
+
+func (n *networkRoot) Open(key string) (*os.File, error) {
+	n.opens.Add(1)
+	return n.Local.Open(key)
+}
+
+func TestReadAhead(t *testing.T) {
+	local, err := storage.NewLocal(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if local.LatencyBound() {
+		t.Fatal("a temp dir reports itself latency-bound")
+	}
+	s3, err := storage.NewS3(config.S3{Endpoint: "s3.invalid", Bucket: "b"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := func(par int) *Server {
+		return &Server{
+			cfg:         &config.Config{Parallelism: par},
+			sts:         map[string]storage.Storage{store.DefaultStorage: local, "net": &networkRoot{Local: local}, "s3": s3},
+			sharedAhead: make(chan struct{}, sharedAhead),
 		}
 	}
-	s2, _, _ := newTestServerCfg(t, s3cfg(16))
-	if s2.readAhead() != 16 {
-		t.Errorf("s3 readAhead = %d want 16", s2.readAhead())
+	for _, c := range []struct {
+		backend      string
+		par          int
+		depth, extra int
+	}{
+		{"default", 16, localAhead, 0},
+		{"default", 1, localAhead, 0},
+		{"s3", 16, 16, 0},
+		{"s3", 1, 4, 12},
+		{"net", 1, 4, 12},
+		{"net", 16, 16, 0},
+	} {
+		w := srv(c.par).readAhead(c.backend)
+		if w.depth != c.depth || w.extra != c.extra {
+			t.Errorf("readAhead(%s) at parallelism %d = %d+%d want %d+%d", c.backend, c.par, w.depth, w.extra, c.depth, c.extra)
+		}
+		if c.extra > 0 && cap(w.shared) != sharedAhead {
+			t.Errorf("readAhead(%s) borrows from a pool of %d want %d", c.backend, cap(w.shared), sharedAhead)
+		}
 	}
-	s3, _, _ := newTestServerCfg(t, s3cfg(1))
-	if s3.readAhead() != 4 {
-		t.Errorf("s3 readAhead floor = %d want 4", s3.readAhead())
+}
+
+// A zstd NAR on a latency-bound file backend must go through the prefetching
+// reader, not the sequential sendfile path: on a CIFS root the latter pays one
+// round trip per chunk in series.
+func TestNetworkRootServesThroughPrefetch(t *testing.T) {
+	var root *networkRoot
+	_, db, ts := newTestServerWith(t, nil, func(base storage.Storage) storage.Storage {
+		root = &networkRoot{Local: base.(*storage.Local)}
+		return root
+	})
+	if _, err := db.CreateCache("default", "c", true, 40); err != nil {
+		t.Fatal(err)
+	}
+	parts := [][]byte{bytes.Repeat([]byte("a"), 4096), bytes.Repeat([]byte("b"), 4096), bytes.Repeat([]byte("c"), 4096)}
+	pushChunked(t, ts, "c", h32, parts, nil, "")
+	gets := root.gets.Load()
+	if got := getNar(t, ts, "/c/default/c/nar/"+h32+".nar", "zstd"); !bytes.Equal(got, bytes.Join(parts, nil)) {
+		t.Fatal("zstd NAR from a network root does not match what was pushed")
+	}
+	if n := root.opens.Load(); n != 0 {
+		t.Errorf("opened %d chunk files for sendfile on a latency-bound root", n)
+	}
+	if n := root.gets.Load() - gets; n != int64(len(parts)) {
+		t.Errorf("read %d chunks through the prefetcher want %d", n, len(parts))
 	}
 }
 

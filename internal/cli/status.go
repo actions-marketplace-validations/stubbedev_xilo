@@ -5,14 +5,14 @@ import (
 	"fmt"
 	"net/http"
 	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
-
 	"github.com/stubbedev/xilo/internal/api"
+	"github.com/stubbedev/xilo/internal/push"
+	"github.com/stubbedev/xilo/internal/store"
 )
 
 // statusCmd answers "what is this machine set up to do?" in one screen.
@@ -77,7 +77,7 @@ func statusCmd() *cobra.Command {
 // serverHealth is a one-word reachability probe, so an unreachable server is
 // distinguishable from a rejected token.
 func serverHealth(ctx context.Context, url string) string {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(url, "/")+"/healthz", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(url, "/")+api.RouteHealth, nil)
 	if err != nil {
 		return styleWarn("unreachable")
 	}
@@ -88,7 +88,7 @@ func serverHealth(ctx context.Context, url string) string {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return styleWarn("unhealthy: " + resp.Status)
+		return styleWarn("unhealthy: " + push.Printable(resp.Status))
 	}
 	return styleOK("reachable")
 }
@@ -101,30 +101,30 @@ func statusIdentity(row func(string, string), url, token string) {
 		row("identity", styleWarn("token rejected: "+err.Error()))
 		return
 	}
-	scope := who.Cache
+	scope := push.Printable(who.Cache)
 	if scope == "" {
 		scope = styleWarn("instance root (no cache scope)")
 	}
-	row("identity", fmt.Sprintf("%s → %s", styleAccent(who.Token), scope))
-	row("perms", strings.Join(displayPerms(who), ", ")+"   "+expiryNote(who.Expires))
+	row("identity", fmt.Sprintf("%s → %s", styleAccent(push.Printable(who.Token)), scope))
+	row("perms", push.Printable(strings.Join(displayPerms(who), ", "))+"   "+expiryNote(who.Expires))
 }
 
 // displayPerms collapses the three management perms back into the single
 // "manage" they are minted as, matching the dashboard.
 func displayPerms(who *api.WhoamiResp) []string {
 	manage := true
-	for _, m := range []string{"create", "configure", "destroy"} {
+	for _, m := range store.ManagePerms {
 		manage = manage && slices.Contains(who.Perms, m)
 	}
 	var out []string
 	for _, p := range who.Perms {
-		if manage && slices.Contains([]string{"create", "configure", "destroy"}, p) {
+		if manage && slices.Contains(store.ManagePerms, p) {
 			continue
 		}
 		out = append(out, p)
 	}
 	if manage {
-		out = append(out, "manage")
+		out = append(out, store.PermManage)
 	}
 	return out
 }
@@ -138,9 +138,9 @@ func expiryNote(expires int64) string {
 	t := time.Unix(expires, 0)
 	days := int(time.Until(t).Hours() / 24)
 	if days < 0 {
-		return styleWarn("expired " + t.Format("2006-01-02"))
+		return styleWarn("expired " + t.Format(time.DateOnly))
 	}
-	return styleDim(fmt.Sprintf("expires %s (%d days)", t.Format("2006-01-02"), days))
+	return styleDim(fmt.Sprintf("expires %s (%d days)", t.Format(time.DateOnly), days))
 }
 
 // statusCache describes the default push/pull target.
@@ -157,23 +157,29 @@ func statusCache(ctx context.Context, row func(string, string), url, cache, toke
 // cache: a substituter line in the managed block, and a netrc entry for
 // private pulls. Both are written by `xilo use` and invisible afterwards.
 func statusLocalNix(row func(string, string), url, cache string) {
-	body, _ := os.ReadFile(filepath.Join(configDir(), "nix", "nix.conf"))
-	subs, keys := parseManagedBlock(string(body))
+	body, err := readIfExists(nixConfPath())
+	if err != nil {
+		row(nixConfName, styleWarn(err.Error()))
+		return
+	}
+	block := parseManagedBlock(body)
+	subs, keys := block.substituters(), block.keys()
 	switch {
 	case len(subs) == 0:
-		row("nix.conf", styleDim("no xilo substituters — run `xilo use <account>/<cache>`"))
-	case cache != "" && !slices.Contains(subs, strings.TrimRight(url, "/")+"/c/"+cache):
-		row("nix.conf", styleWarn(cache+" not wired")+styleDim(fmt.Sprintf("  (%d other substituter(s))", len(subs))))
+		row(nixConfName, styleDim("no xilo substituters — run `xilo use <account>/<cache>`"))
+	case cache != "" && !slices.Contains(subs, api.CacheURL(url, cache)):
+		row(nixConfName, styleWarn(cache+" not wired")+styleDim(fmt.Sprintf("  (%d other substituter(s))", len(subs))))
 	default:
-		row("nix.conf", styleOK(fmt.Sprintf("%d substituter(s), %d trusted key(s)", len(subs), len(keys))))
+		row(nixConfName, styleOK(fmt.Sprintf("%d substituter(s), %d trusted key(s)", len(subs), len(keys))))
 	}
 
-	host := hostOf(url)
-	netrc, err := os.ReadFile(filepath.Join(os.Getenv("HOME"), ".netrc"))
+	server, _ := parseServer(url)
+	host := server.host
+	netrc, err := os.ReadFile(netrcPath())
 	switch {
 	case err != nil:
 		row("netrc", styleDim("no ~/.netrc — fine unless a cache you pull is private"))
-	case strings.Contains(string(netrc), "machine "+host+" "), strings.Contains(string(netrc), "machine "+host+"\n"):
+	case hasNetrcMachine(string(netrc), host):
 		row("netrc", styleOK("entry for "+host))
 	default:
 		row("netrc", styleWarn("no entry for "+host)+styleDim(" — private pulls will 401; run `xilo use <account>/<cache>`"))

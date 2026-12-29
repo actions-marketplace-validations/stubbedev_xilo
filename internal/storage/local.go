@@ -3,14 +3,19 @@ package storage
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"syscall"
 )
 
 // Local stores blobs as files under Root. Writes are atomic (temp file +
 // rename) so a crashed push never leaves a half-written chunk.
-type Local struct{ root string }
+type Local struct {
+	root    string
+	network bool
+}
 
 func NewLocal(root string) (*Local, error) {
 	if root == "" {
@@ -19,13 +24,31 @@ func NewLocal(root string) (*Local, error) {
 	if err := os.MkdirAll(root, 0o755); err != nil {
 		return nil, err
 	}
-	return &Local{root: root}, nil
+	network, err := onNetworkFS(root)
+	if err != nil {
+		return nil, fmt.Errorf("storage.local.root %s: %w", root, err)
+	}
+	return &Local{root: root, network: network}, nil
 }
 
-func (l *Local) path(key string) string { return filepath.Join(l.root, filepath.FromSlash(key)) }
+// LatencyBound is true when the root is a network mount (NFS, SMB, a FUSE
+// bridge to remote storage): every chunk read is then a round trip, as it is
+// against S3, and wants the same prefetch.
+func (l *Local) LatencyBound() bool { return l.network }
+
+func (l *Local) path(key string) (string, error) {
+	rel := filepath.FromSlash(key)
+	if !filepath.IsLocal(rel) {
+		return "", fmt.Errorf("storage key %q leaves the storage root", key)
+	}
+	return filepath.Join(l.root, rel), nil
+}
 
 func (l *Local) Put(ctx context.Context, key string, r io.Reader) error {
-	dst := l.path(key)
+	dst, err := l.path(key)
+	if err != nil {
+		return err
+	}
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return err
 	}
@@ -66,11 +89,27 @@ func syncDir(dir string) error {
 }
 
 func (l *Local) Get(ctx context.Context, key string) (io.ReadCloser, error) {
-	return os.Open(l.path(key))
+	f, err := l.Open(key)
+	if err != nil {
+		return nil, err
+	}
+	return f, nil
+}
+
+func (l *Local) Open(key string) (*os.File, error) {
+	path, err := l.path(key)
+	if err != nil {
+		return nil, err
+	}
+	return os.Open(path)
 }
 
 func (l *Local) Has(ctx context.Context, key string) (bool, error) {
-	_, err := os.Stat(l.path(key))
+	path, err := l.path(key)
+	if err != nil {
+		return false, err
+	}
+	_, err = os.Stat(path)
 	if err == nil {
 		return true, nil
 	}
@@ -81,7 +120,11 @@ func (l *Local) Has(ctx context.Context, key string) (bool, error) {
 }
 
 func (l *Local) Delete(ctx context.Context, key string) error {
-	err := os.Remove(l.path(key))
+	path, err := l.path(key)
+	if err != nil {
+		return err
+	}
+	err = os.Remove(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
@@ -96,4 +139,13 @@ func (l *Local) DeleteMany(ctx context.Context, keys []string) error {
 		}
 	}
 	return nil
+}
+
+func (l *Local) Space() (Space, error) {
+	var st syscall.Statfs_t
+	if err := syscall.Statfs(l.root, &st); err != nil {
+		return Space{}, fmt.Errorf("statfs %s: %w", l.root, err)
+	}
+	bsize := uint64(st.Bsize)
+	return Space{Free: uint64(st.Bavail) * bsize, Total: uint64(st.Blocks) * bsize}, nil
 }

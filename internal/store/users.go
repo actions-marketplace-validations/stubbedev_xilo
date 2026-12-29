@@ -3,15 +3,11 @@ package store
 import (
 	"database/sql"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 )
 
-// User is a dashboard account. Role "owner" manages everything and is held
-// only by the bootstrap account — it is never granted, demoted, or deleted;
-// "user" can
-// sign in and manage their own account (namespace membership scopes what they
-// see — added with namespaces).
 // RoleSuperadmin administers the instance itself — policy, plans, storage,
 // every organization and every user. It is not a tenant: it owns no account
 // and holds no caches, because running the service and buying it are different
@@ -24,6 +20,12 @@ const RoleSuperadmin = "superadmin"
 // admin / user) for authority *inside* an organization — a user with no
 // instance role at all is the owner of their own workspace.
 const RoleUser = "user"
+
+// Roles inside an organization, beside RoleUser.
+const (
+	RoleOwner = "owner" // the creator, fixed
+	RoleAdmin = "admin"
+)
 
 type User struct {
 	ID          int64
@@ -62,61 +64,93 @@ func scanUser(row interface{ Scan(...any) error }) (*User, error) {
 
 // CreateUser inserts a dashboard user with a bcrypt password hash, plus their
 // personal account (kind "user", slug == username) with the user as its
-// admin. Usernames and account slugs share one global pool.
+// admin. Usernames and account slugs share one global pool. It returns the
+// stored row, so what callers render and mail is the record validation
+// accepted — never the raw form echo.
 func (db *DB) CreateUser(name, email, passHash, role string) (*User, error) {
-	return db.createUser(name, email, passHash, role, "active")
+	return db.createUser(name, email, passHash, role, StatusActive)
 }
 
-// CreatePendingUser is CreateUser for self-registration awaiting approval.
-func (db *DB) CreatePendingUser(name, email, passHash string) (*User, error) {
-	return db.createUser(name, email, passHash, "user", "pending")
+// Signup is a self-registration: the user, their own account on the chosen plan
+// (0 = none), and an organization of theirs when Org names one.
+type Signup struct {
+	Name, Email, PassHash string
+	Status                string
+	PlanID                int64
+	Org                   string
+}
+
+// SignUp stores a registration whole or not at all, so nobody ends up outside
+// the plan they signed up for.
+func (db *DB) SignUp(in Signup) (*User, error) {
+	u := &User{Name: in.Name, Email: in.Email, PassHash: in.PassHash, Role: RoleUser, Status: in.Status, Created: time.Now().Unix()}
+	err := db.write(func(tx *sql.Tx) error {
+		workspace, err := insertUser(tx, u)
+		if err != nil {
+			return err
+		}
+		if err := setAccountPlan(tx, workspace, in.PlanID); err != nil {
+			return err
+		}
+		if in.Org == "" {
+			return nil
+		}
+		return createOrg(tx, &Account{Slug: in.Org, Kind: KindOrg, Created: u.Created}, u.ID, in.PlanID)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return db.GetUser(u.ID)
 }
 
 func (db *DB) createUser(name, email, passHash, role, status string) (*User, error) {
-	if !ValidSlug(name) {
-		return nil, errors.New("invalid username (lowercase letters, digits, - and _)")
-	}
 	u := &User{Name: name, Email: email, PassHash: passHash, Role: role, Status: status, Created: time.Now().Unix()}
 	err := db.write(func(tx *sql.Tx) error {
-		var taken int
-		if err := tx.QueryRow(`SELECT 1 FROM accounts WHERE slug=?`, name).Scan(&taken); err == nil {
-			return ErrNameTaken
-		} else if !errors.Is(err, sql.ErrNoRows) {
-			return err
-		}
-		var email any
-		if u.Email != "" {
-			email = u.Email
-		}
-		if err := tx.QueryRow(
-			`INSERT INTO users (username,email,password_hash,role,status,created) VALUES (?,?,?,?,?,?) RETURNING id`,
-			u.Name, email, u.PassHash, u.Role, u.Status, u.Created).Scan(&u.ID); err != nil {
-			return err
-		}
-		// A superadmin administers organizations; it is not in one. Everyone
-		// else gets a workspace of their own, named after them, which is what
-		// their caches hang off.
-		if u.Role == RoleSuperadmin {
-			return nil
-		}
-		var accID int64
-		if err := tx.QueryRow(`INSERT INTO accounts (slug, kind, created) VALUES (?,?,?) RETURNING id`,
-			u.Name, "org", u.Created).Scan(&accID); err != nil {
-			return err
-		}
-		_, err := tx.Exec(`INSERT INTO account_members (account_id, user_id, role) VALUES (?,?,'owner')`, accID, u.ID)
+		_, err := insertUser(tx, u)
 		return err
 	})
 	if err != nil {
 		return nil, err
 	}
-	return u, nil
+	return db.GetUser(u.ID)
+}
+
+// insertUser returns the id of the account that came with the user, 0 for a
+// superadmin: that role administers organizations and is not in one. Everyone
+// else gets a workspace named after them, which is what their caches hang off.
+func insertUser(tx *sql.Tx, u *User) (workspace int64, err error) {
+	if !ValidSlug(u.Name) {
+		return 0, errors.New("invalid username (lowercase letters, digits, - and _)")
+	}
+	var taken int
+	if err := tx.QueryRow(`SELECT 1 FROM accounts WHERE slug=?`, u.Name).Scan(&taken); err == nil {
+		return 0, ErrNameTaken
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return 0, err
+	}
+	var email any
+	if u.Email != "" {
+		email = u.Email
+	}
+	if err := tx.QueryRow(
+		`INSERT INTO users (username,email,password_hash,role,status,created) VALUES (?,?,?,?,?,?) RETURNING id`,
+		u.Name, email, u.PassHash, u.Role, u.Status, u.Created).Scan(&u.ID); err != nil {
+		return 0, err
+	}
+	if u.Role == RoleSuperadmin {
+		return 0, nil
+	}
+	if err := tx.QueryRow(`INSERT INTO accounts (slug, kind, created) VALUES (?,?,?) RETURNING id`,
+		u.Name, "org", u.Created).Scan(&workspace); err != nil {
+		return 0, err
+	}
+	return workspace, makeOwner(tx, workspace, u.ID)
 }
 
 // GetUser resolves a live user; a soft-deleted one reads as ErrNotFound. The
 // activity entries keep the actor's name at write time, so it needs no lookup here.
 func (db *DB) GetUser(id int64) (*User, error) {
-	u, err := scanUser(db.r.QueryRow(`SELECT `+userCols+` FROM users WHERE id=? AND status<>'deleted'`, id))
+	u, err := scanUser(db.r.QueryRow(`SELECT `+userCols+` FROM users WHERE id=? AND status<>`+sqlDeleted, id))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -126,7 +160,7 @@ func (db *DB) GetUser(id int64) (*User, error) {
 // GetUserByName resolves a live (not soft-deleted) user by username. Used only
 // by the sign-in path, which must never match a deleted account.
 func (db *DB) GetUserByName(name string) (*User, error) {
-	u, err := scanUser(db.r.QueryRow(`SELECT `+userCols+` FROM users WHERE username=? AND status<>'deleted'`, name))
+	u, err := scanUser(db.r.QueryRow(`SELECT `+userCols+` FROM users WHERE username=? AND status<>`+sqlDeleted, name))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -137,7 +171,7 @@ func (db *DB) GetUserByName(name string) (*User, error) {
 // contains an @.
 func (db *DB) GetUserByLogin(login string) (*User, error) {
 	if strings.Contains(login, "@") {
-		u, err := scanUser(db.r.QueryRow(`SELECT `+userCols+` FROM users WHERE email=? AND status<>'deleted'`, login))
+		u, err := scanUser(db.r.QueryRow(`SELECT `+userCols+` FROM users WHERE email=? AND status<>`+sqlDeleted, login))
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
 		}
@@ -147,7 +181,7 @@ func (db *DB) GetUserByLogin(login string) (*User, error) {
 }
 
 func (db *DB) ListUsers() ([]User, error) {
-	rows, err := db.r.Query(`SELECT ` + userCols + ` FROM users WHERE status<>'deleted' ORDER BY username`)
+	rows, err := db.r.Query(`SELECT ` + userCols + ` FROM users WHERE status<>` + sqlDeleted + ` ORDER BY username`)
 	if err != nil {
 		return nil, err
 	}
@@ -174,6 +208,51 @@ func (db *DB) SetUserPassword(id int64, passHash string) error {
 		_, err := tx.Exec(`UPDATE users SET password_hash=? WHERE id=?`, passHash, id)
 		return err
 	})
+}
+
+// ErrPasswordChanged refuses a change authorized by a password that is no
+// longer the current one.
+var ErrPasswordChanged = errors.New("the password was changed meanwhile")
+
+// ReplaceUserPassword changes a password only while it is still the one the
+// request was checked against.
+func (db *DB) ReplaceUserPassword(id int64, currentHash, newHash string) error {
+	return db.write(func(tx *sql.Tx) error {
+		res, err := tx.Exec(`UPDATE users SET password_hash=? WHERE id=? AND password_hash=?`, newHash, id, currentHash)
+		if err != nil {
+			return fmt.Errorf("replace the password of user %d: %w", id, err)
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("replace the password of user %d: %w", id, err)
+		}
+		if n == 0 {
+			return ErrPasswordChanged
+		}
+		return nil
+	})
+}
+
+// bcrypt ignores what follows its 72nd byte.
+const (
+	MinPassword = 8
+	MaxPassword = 72
+)
+
+var (
+	ErrPasswordShort = fmt.Errorf("passwords need at least %d characters", MinPassword)
+	ErrPasswordLong  = fmt.Errorf("passwords are at most %d bytes", MaxPassword)
+)
+
+// ValidPassword is the rule every new password goes through.
+func ValidPassword(pw string) error {
+	switch {
+	case len(pw) < MinPassword:
+		return ErrPasswordShort
+	case len(pw) > MaxPassword:
+		return ErrPasswordLong
+	}
+	return nil
 }
 
 // SetUserStatus flips approval state ("active" | "pending").
@@ -240,10 +319,10 @@ func (db *DB) DeleteUser(id int64) error {
 			(SELECT id FROM accounts WHERE slug=?)`, name); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(`UPDATE accounts SET status='deleted' WHERE slug=?`, name); err != nil {
+		if _, err := tx.Exec(`UPDATE accounts SET status=`+sqlDeleted+` WHERE slug=?`, name); err != nil {
 			return err
 		}
-		_, err := tx.Exec(`UPDATE users SET status='deleted', email=NULL WHERE id=?`, id)
+		_, err := tx.Exec(`UPDATE users SET status=`+sqlDeleted+`, email=NULL WHERE id=?`, id)
 		return err
 	})
 }
@@ -262,6 +341,8 @@ func (db *DB) UserTOTP(id int64) (secret []byte, enabled bool, err error) {
 	return secret, e != 0, err
 }
 
+var ErrTOTPEnabled = errors.New("two-factor authentication is already enabled")
+
 // SetUserTOTPSecret stores a freshly-generated secret (not yet enabled).
 func (db *DB) SetUserTOTPSecret(id int64, secret []byte) error {
 	sealed, err := db.seal(secret)
@@ -269,8 +350,18 @@ func (db *DB) SetUserTOTPSecret(id int64, secret []byte) error {
 		return err
 	}
 	return db.write(func(tx *sql.Tx) error {
-		_, err := tx.Exec(`UPDATE users SET totp_secret=?, totp_enabled=0 WHERE id=?`, sealed, id)
-		return err
+		res, err := tx.Exec(`UPDATE users SET totp_secret=? WHERE id=? AND totp_enabled=0`, sealed, id)
+		if err != nil {
+			return fmt.Errorf("store totp secret of user %d: %w", id, err)
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("store totp secret of user %d: %w", id, err)
+		}
+		if n == 0 {
+			return ErrTOTPEnabled
+		}
+		return nil
 	})
 }
 

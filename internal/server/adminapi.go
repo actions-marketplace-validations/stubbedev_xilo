@@ -16,50 +16,77 @@ import (
 // registerAdminAPI wires the JSON management API (/api/v1/…). Every endpoint
 // requires a token carrying the "admin" perm — the remote twin of the local
 // `xilo cache`/`xilo token` commands and the dashboard.
-func (s *Server) registerAdminAPI(mux *http.ServeMux) {
-	mux.HandleFunc("GET /api/v1/caches", s.apiAdmin(s.apiListCaches))
-	mux.HandleFunc("POST /api/v1/caches", s.apiCreateCache)
-	mux.HandleFunc("GET /api/v1/caches/{account}/{name}", s.apiNS("configure", s.apiGetCache))
-	mux.HandleFunc("PATCH /api/v1/caches/{account}/{name}", s.apiNS("configure", s.apiConfigureCache))
-	mux.HandleFunc("POST /api/v1/caches/{account}/{name}/rotate", s.apiNS("configure", s.apiRotateKey))
-	mux.HandleFunc("DELETE /api/v1/caches/{account}/{name}", s.apiNS("destroy", s.apiDeleteCache))
-	mux.HandleFunc("GET /api/v1/accounts", s.apiAdmin(s.apiListAccounts))
-	mux.HandleFunc("POST /api/v1/accounts", s.apiAdmin(s.apiCreateAccount))
-	mux.HandleFunc("DELETE /api/v1/accounts/{account}", s.apiAdmin(s.apiDeleteAccount))
+func (s *Server) registerAdminAPI(mux router) {
+	mux.HandleFunc(onGet+api.RouteCaches, s.apiAdmin(s.apiListCaches))
+	mux.HandleFunc(onPost+api.RouteCaches, s.apiLive(store.PermCreate, s.apiCreateCache))
+	mux.HandleFunc(onGet+api.RouteCache, s.apiNS(store.PermConfigure, s.apiGetCache))
+	mux.HandleFunc(onPatch+api.RouteCache, s.apiNS(store.PermConfigure, s.apiConfigureCache))
+	mux.HandleFunc(onPost+api.RouteCacheRotate, s.apiNS(store.PermConfigure, s.apiRotateKey))
+	mux.HandleFunc(onDelete+api.RouteCache, s.apiNS(store.PermDestroy, s.apiDeleteCache))
+	mux.HandleFunc(onGet+api.RouteAccounts, s.apiAdmin(s.apiListAccounts))
+	mux.HandleFunc(onPost+api.RouteAccounts, s.apiAdmin(s.apiCreateAccount))
+	mux.HandleFunc(onDelete+api.RouteAccount, s.apiAdmin(s.apiDeleteAccount))
 	// "namespace" was this layer's old name; the routes stay so existing
 	// clients and the k6 conformance suite keep working.
-	mux.HandleFunc("GET /api/v1/namespaces", s.apiAdmin(s.apiListAccounts))
-	mux.HandleFunc("POST /api/v1/namespaces", s.apiAdmin(s.apiCreateAccount))
-	mux.HandleFunc("GET /api/v1/whoami", s.apiWhoami)
-	mux.HandleFunc("GET /api/v1/tokens", s.apiAdmin(s.apiListTokens))
-	mux.HandleFunc("POST /api/v1/tokens", s.apiAdmin(s.apiCreateToken))
-	mux.HandleFunc("POST /api/v1/tokens/{id}/revoke", s.apiAdmin(s.apiRevokeToken))
-	mux.HandleFunc("POST /api/v1/gc", s.apiAdmin(s.apiGC))
+	mux.HandleFunc(onGet+api.RouteNamespaces, s.apiAdmin(s.apiListAccounts))
+	mux.HandleFunc(onPost+api.RouteNamespaces, s.apiAdmin(s.apiCreateAccount))
+	mux.HandleFunc(onGet+api.RouteWhoami, s.apiWhoami)
+	mux.HandleFunc(onGet+api.RouteTokens, s.apiAdmin(s.apiListTokens))
+	mux.HandleFunc(onPost+api.RouteTokens, s.apiAdmin(s.apiCreateToken))
+	mux.HandleFunc(onPost+api.RouteTokenRevoke, s.apiAdmin(s.apiRevokeToken))
+	mux.HandleFunc(onPost+api.RouteGC, s.apiAdmin(s.apiGC))
+}
+
+// maxManageBody bounds a management request, whose body is a few settings.
+const maxManageBody = 64 << 10
+
+// apiGate runs h for a caller that passes allowed, both before the body is read
+// and after it has arrived.
+func (s *Server) apiGate(allowed func(*http.Request) bool, needed string, h http.HandlerFunc) http.HandlerFunc {
+	check := func(w http.ResponseWriter, r *http.Request) bool {
+		if allowed(r) {
+			return true
+		}
+		s.metrics.authFailures.Add(1)
+		apiError(w, http.StatusUnauthorized, needed+" token required")
+		return false
+	}
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !check(w, r) {
+			return
+		}
+		if err := bufferBody(w, r, maxManageBody); err != nil {
+			apiError(w, bodyErrorStatus(err), err.Error())
+			return
+		}
+		if check(w, r) {
+			h(w, r)
+		}
+	}
 }
 
 // apiAdmin gates a handler behind an instance-admin token.
 func (s *Server) apiAdmin(h http.HandlerFunc) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		if !s.db.AuthorizeAdmin(extractToken(r), time.Now().Unix()) {
-			s.metrics.authFailures.Add(1)
-			apiError(w, http.StatusUnauthorized, "admin token required")
-			return
-		}
-		h(w, r)
-	}
+	return s.apiGate(func(r *http.Request) bool {
+		return s.db.AuthorizeAdmin(extractToken(r), time.Now().Unix())
+	}, store.PermAdmin, h)
 }
 
 // apiNS gates a per-cache handler behind the given management perm scoped to
 // the {account}/{name} path (admin tokens always pass).
 func (s *Server) apiNS(perm string, h http.HandlerFunc) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		if !s.db.AuthorizeNS(extractToken(r), r.PathValue("account"), r.PathValue("name"), perm, time.Now().Unix()) {
-			s.metrics.authFailures.Add(1)
-			apiError(w, http.StatusUnauthorized, perm+" token required")
-			return
-		}
-		h(w, r)
-	}
+	return s.apiGate(func(r *http.Request) bool {
+		return s.db.AuthorizeNS(extractToken(r), r.PathValue(api.ParamAccount), r.PathValue(api.ParamName), perm, time.Now().Unix())
+	}, perm, h)
+}
+
+// apiLive gates a handler that reads its scope from the body behind any live
+// token; the handler checks the rest.
+func (s *Server) apiLive(needed string, h http.HandlerFunc) http.HandlerFunc {
+	return s.apiGate(func(r *http.Request) bool {
+		_, ok := s.db.TokenBySecret(extractToken(r), time.Now().Unix())
+		return ok
+	}, needed, h)
 }
 
 // apiError writes a JSON error body so CLI clients can show a clean message.
@@ -69,7 +96,7 @@ func apiError(w http.ResponseWriter, code int, msg string) {
 
 // jsonStatus is jsonOut with an explicit status code (headers must precede it).
 func jsonStatus(w http.ResponseWriter, code int, v any) {
-	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set(api.HeaderContentType, api.MediaJSON)
 	w.WriteHeader(code)
 	json.NewEncoder(w).Encode(v)
 }
@@ -91,13 +118,13 @@ func apiToken(t store.Token) api.Token {
 
 // apiCacheByName resolves {account}/{name}, writing a JSON 404 when unknown.
 func (s *Server) apiCacheByName(w http.ResponseWriter, r *http.Request) (*store.Cache, bool) {
-	c, err := s.db.GetCache(r.PathValue("account"), r.PathValue("name"))
+	c, err := s.db.GetCache(r.Context(), r.PathValue(api.ParamAccount), r.PathValue(api.ParamName))
 	if errors.Is(err, store.ErrNotFound) {
 		apiError(w, http.StatusNotFound, "no such cache")
 		return nil, false
 	}
 	if err != nil {
-		apiError(w, http.StatusInternalServerError, err.Error())
+		apiInternal(w, r, err)
 		return nil, false
 	}
 	return c, true
@@ -106,7 +133,7 @@ func (s *Server) apiCacheByName(w http.ResponseWriter, r *http.Request) (*store.
 func (s *Server) apiListCaches(w http.ResponseWriter, r *http.Request) {
 	caches, err := s.db.ListCaches()
 	if err != nil {
-		apiError(w, http.StatusInternalServerError, err.Error())
+		apiInternal(w, r, err)
 		return
 	}
 	out := make([]api.Cache, 0, len(caches))
@@ -134,26 +161,23 @@ func (s *Server) apiCreateCache(w http.ResponseWriter, r *http.Request) {
 		}
 		req.Account = t.Account
 	}
-	if strings.Contains(req.Name, "/") || strings.Contains(req.Account, "/") {
-		apiError(w, http.StatusBadRequest, "names cannot contain '/'")
+	if strings.Contains(req.Account, "/") {
+		apiError(w, http.StatusBadRequest, "account names cannot contain '/'")
 		return
 	}
 	// create tokens work within their scope; admin tokens anywhere.
-	if !s.db.AuthorizeNS(extractToken(r), req.Account, req.Name, "create", time.Now().Unix()) {
+	if !s.db.AuthorizeNS(extractToken(r), req.Account, req.Name, store.PermCreate, time.Now().Unix()) {
 		s.metrics.authFailures.Add(1)
 		apiError(w, http.StatusUnauthorized, "create token required")
 		return
 	}
 	// Scoped create tokens are bound by the account's plan quota, same as the
 	// admin-UI path; only instance-admin tokens create without limit.
+	limits := store.NoLimits
 	if !s.db.AuthorizeAdmin(extractToken(r), time.Now().Unix()) {
-		acc, err := s.db.GetAccount(req.Account)
-		if err != nil {
+		limits = store.PlanLimits
+		if _, err := s.db.GetAccount(req.Account); err != nil {
 			apiError(w, http.StatusBadRequest, "unknown account")
-			return
-		}
-		if err := s.checkCacheQuota(r.Context(), acc); err != nil {
-			apiError(w, http.StatusForbidden, err.Error())
 			return
 		}
 	}
@@ -165,13 +189,11 @@ func (s *Server) apiCreateCache(w http.ResponseWriter, r *http.Request) {
 		apiError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	c, err := s.db.CreateCache(req.Account, req.Name, req.Public, req.Priority)
+	c, err := s.db.AddCache(store.CacheSpec{
+		Account: req.Account, Name: req.Name, Storage: stName, Public: req.Public, Priority: req.Priority, Limits: limits,
+	})
 	if err != nil {
-		apiError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	if err := s.assignStorage(c, stName); err != nil {
-		apiError(w, http.StatusInternalServerError, err.Error())
+		apiFail(w, r, http.StatusBadRequest, err)
 		return
 	}
 	jsonStatus(w, http.StatusCreated, apiCache(c))
@@ -180,7 +202,7 @@ func (s *Server) apiCreateCache(w http.ResponseWriter, r *http.Request) {
 func (s *Server) apiListAccounts(w http.ResponseWriter, r *http.Request) {
 	nss, err := s.db.ListAccounts()
 	if err != nil {
-		apiError(w, http.StatusInternalServerError, err.Error())
+		apiInternal(w, r, err)
 		return
 	}
 	out := make([]api.AccountResp, 0, len(nss))
@@ -202,7 +224,7 @@ func (s *Server) apiWhoami(w http.ResponseWriter, r *http.Request) {
 	}
 	resp := api.WhoamiResp{
 		Token: t.Name, Account: t.Account, Caches: t.Caches, Perms: t.Perms,
-		Expires: t.Expires, Admin: slices.Contains(t.Perms, "admin"),
+		Expires: t.Expires, Admin: slices.Contains(t.Perms, store.PermAdmin),
 	}
 	// Resolve the stored scope to the "account/cache" shape every other
 	// surface uses; admin-only tokens ("*") carry no cache and stay empty.
@@ -225,30 +247,30 @@ func (s *Server) apiCreateAccount(w http.ResponseWriter, r *http.Request) {
 		apiError(w, http.StatusBadRequest, "invalid account name")
 		return
 	}
-	ns, err := s.db.EnsureAccount(req.Name, "org")
+	ns, err := s.db.EnsureAccount(req.Name, store.KindOrg)
 	if errors.Is(err, store.ErrSlugReserved) {
 		apiError(w, http.StatusConflict, "account name is reserved")
 		return
 	}
 	if err != nil {
-		apiError(w, http.StatusInternalServerError, err.Error())
+		apiFail(w, r, http.StatusBadRequest, err)
 		return
 	}
 	jsonStatus(w, http.StatusCreated, api.AccountResp{Name: ns.Slug, Created: ns.Created})
 }
 
 func (s *Server) apiDeleteAccount(w http.ResponseWriter, r *http.Request) {
-	ns, err := s.db.GetAccount(r.PathValue("account"))
+	ns, err := s.db.GetAccount(r.PathValue(api.ParamAccount))
 	if errors.Is(err, store.ErrNotFound) {
 		apiError(w, http.StatusNotFound, "no such account")
 		return
 	}
 	if err != nil {
-		apiError(w, http.StatusInternalServerError, err.Error())
+		apiInternal(w, r, err)
 		return
 	}
 	if err := s.db.DeleteOrg(ns.ID); err != nil {
-		apiError(w, http.StatusConflict, err.Error())
+		apiFail(w, r, http.StatusConflict, err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -261,7 +283,7 @@ func (s *Server) apiGetCache(w http.ResponseWriter, r *http.Request) {
 	}
 	st, err := s.db.CacheStats(c.ID)
 	if err != nil {
-		apiError(w, http.StatusInternalServerError, err.Error())
+		apiInternal(w, r, err)
 		return
 	}
 	jsonOut(w, api.CacheDetail{
@@ -294,12 +316,12 @@ func (s *Server) apiConfigureCache(w http.ResponseWriter, r *http.Request) {
 		maxBytes = *req.MaxBytes
 	}
 	if err := s.db.UpdateCache(c.ID, public, priority, retention, maxBytes); err != nil {
-		apiError(w, http.StatusInternalServerError, err.Error())
+		apiFail(w, r, http.StatusBadRequest, err)
 		return
 	}
-	c, err := s.db.GetCacheByID(c.ID)
+	c, err := s.db.GetCacheByID(r.Context(), c.ID)
 	if err != nil {
-		apiError(w, http.StatusInternalServerError, err.Error())
+		apiInternal(w, r, err)
 		return
 	}
 	jsonOut(w, apiCache(c))
@@ -310,9 +332,9 @@ func (s *Server) apiRotateKey(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	nc, err := s.db.RotateKey(c.ID, c.Name)
+	nc, err := s.db.RotateKey(r.Context(), c.ID)
 	if err != nil {
-		apiError(w, http.StatusInternalServerError, err.Error())
+		apiInternal(w, r, err)
 		return
 	}
 	jsonOut(w, apiCache(nc))
@@ -324,7 +346,7 @@ func (s *Server) apiDeleteCache(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.db.DeleteCache(c.ID); err != nil {
-		apiError(w, http.StatusInternalServerError, err.Error())
+		apiInternal(w, r, err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -333,7 +355,7 @@ func (s *Server) apiDeleteCache(w http.ResponseWriter, r *http.Request) {
 func (s *Server) apiListTokens(w http.ResponseWriter, r *http.Request) {
 	toks, err := s.db.ListTokens()
 	if err != nil {
-		apiError(w, http.StatusInternalServerError, err.Error())
+		apiInternal(w, r, err)
 		return
 	}
 	out := make([]api.Token, 0, len(toks))
@@ -361,27 +383,27 @@ func (s *Server) apiCreateToken(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if err != nil {
-			apiError(w, http.StatusInternalServerError, err.Error())
+			apiInternal(w, r, err)
 			return
 		}
 		nsID = ns.ID
 	}
-	secret, t, err := s.db.CreateToken(nsID, req.Name, req.Caches, req.Perms, req.Expires)
+	secret, t, err := s.db.CreateToken(nsID, req.Name, req.Caches, req.Perms, s.capTokenExpiry(req.Expires))
 	if err != nil {
-		apiError(w, http.StatusBadRequest, err.Error())
+		apiFail(w, r, http.StatusBadRequest, err)
 		return
 	}
 	jsonStatus(w, http.StatusCreated, api.CreateTokenResp{Secret: secret, Token: apiToken(*t)})
 }
 
 func (s *Server) apiRevokeToken(w http.ResponseWriter, r *http.Request) {
-	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	id, err := strconv.ParseInt(r.PathValue(api.ParamID), 10, 64)
 	if err != nil {
 		apiError(w, http.StatusBadRequest, "id must be a number")
 		return
 	}
 	if err := s.db.RevokeToken(id); err != nil {
-		apiError(w, http.StatusInternalServerError, err.Error())
+		apiInternal(w, r, err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -392,20 +414,14 @@ func (s *Server) apiGC(w http.ResponseWriter, r *http.Request) {
 	if r.ContentLength != 0 && !decodeJSON(w, r, &req) {
 		return
 	}
-	var evicted int64
-	if req.EvictOlderThan > 0 {
-		cutoff := time.Now().Unix() - req.EvictOlderThan
-		n, err := s.db.EvictPathsOlderThan(cutoff)
-		if err != nil {
-			apiError(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-		evicted = n
-	}
-	deleted, freed, err := s.runGC(r.Context())
-	if err != nil {
-		apiError(w, http.StatusInternalServerError, err.Error())
+	if req.EvictOlderThan < 0 || req.EvictOlderThan > store.MaxRetention {
+		apiError(w, http.StatusBadRequest, "evict_older_than is out of range")
 		return
 	}
-	jsonOut(w, api.GCResp{Evicted: evicted, Deleted: deleted, FreedBytes: freed})
+	res, err := s.runGC(r.Context(), time.Duration(req.EvictOlderThan)*time.Second)
+	if err != nil {
+		apiInternal(w, r, err)
+		return
+	}
+	jsonOut(w, api.GCResp{Evicted: int64(res.Evicted), Deleted: res.Deleted, FreedBytes: res.Freed})
 }

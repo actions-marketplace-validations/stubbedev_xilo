@@ -2,6 +2,7 @@ package store
 
 import (
 	"bytes"
+	"context"
 	"path/filepath"
 	"testing"
 	"time"
@@ -17,13 +18,18 @@ func TestSaltRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	db.SetSalt("s3cret")
+	if err := db.SetKeyHost("xilo.test"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetSalt("s3cret"); err != nil {
+		t.Fatal(err)
+	}
 
 	c, err := db.CreateCache("acme", "web", true, 40)
 	if err != nil {
 		t.Fatal(err)
 	}
-	u, err := db.CreateUser("alice", "", "h", "user")
+	u, err := db.CreateUser("alice", "", "h", RoleUser)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -31,7 +37,7 @@ func TestSaltRoundTrip(t *testing.T) {
 	if err := db.SetUserTOTPSecret(u.ID, totp); err != nil {
 		t.Fatal(err)
 	}
-	sec, tok, err := db.CreateToken(c.AccountID, "ci", []string{"web"}, []string{"pull"}, 0)
+	sec, tok, err := db.CreateToken(c.AccountID, "ci", []string{"web"}, []string{PermPull}, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -54,15 +60,20 @@ func TestSaltRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	db.SetSalt("s3cret")
-	got, err := db.GetCache("acme", "web")
+	if err := db.SetKeyHost("xilo.test"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetSalt("s3cret"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := db.GetCache(context.Background(), "acme", "web")
 	if err != nil || !bytes.Equal(got.PrivKey, c.PrivKey) {
 		t.Fatalf("privkey round-trip: %v", err)
 	}
 	if s, _, err := db.UserTOTP(u.ID); err != nil || !bytes.Equal(s, totp) {
 		t.Fatalf("totp round-trip: %v", err)
 	}
-	if !db.Authorize(sec, "acme", "web", "pull", time.Now().Unix()) {
+	if !db.Authorize(sec, "acme", "web", PermPull, time.Now().Unix()) {
 		t.Fatalf("token %d should authorize under the same salt", tok.ID)
 	}
 	db.Close()
@@ -72,15 +83,20 @@ func TestSaltRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := db.SetKeyHost("xilo.test"); err != nil {
+		t.Fatal(err)
+	}
 	defer db.Close()
-	db.SetSalt("other")
-	if _, err := db.GetCache("acme", "web"); err == nil {
+	if err := db.SetSalt("other"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.GetCache(context.Background(), "acme", "web"); err == nil {
 		t.Fatal("privkey decrypted under the wrong salt")
 	}
 	if _, _, err := db.UserTOTP(u.ID); err == nil {
 		t.Fatal("totp decrypted under the wrong salt")
 	}
-	if db.Authorize(sec, "acme", "web", "pull", time.Now().Unix()) {
+	if db.Authorize(sec, "acme", "web", PermPull, time.Now().Unix()) {
 		t.Fatal("token authorized under the wrong salt")
 	}
 }

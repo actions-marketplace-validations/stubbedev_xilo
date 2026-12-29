@@ -3,10 +3,14 @@ package server
 import (
 	"encoding/json"
 	"fmt"
+	"log"
+	"net"
 	"net/http"
 	"runtime"
 	"sync/atomic"
 	"time"
+
+	"github.com/stubbedev/xilo/internal/api"
 )
 
 // countersKey is the settings-table row holding the persisted counter totals.
@@ -21,6 +25,7 @@ func (s *Server) restoreCounters() {
 		var snap map[string]int64
 		if err := json.Unmarshal([]byte(v), &snap); err == nil {
 			s.metrics.restore(snap)
+			s.lastSavedCounters = v
 		}
 	}
 	s.stat.lastPull = s.metrics.reqTotal.Load()
@@ -37,9 +42,11 @@ func (s *Server) persistCounters() {
 	if err != nil || string(b) == s.lastSavedCounters {
 		return
 	}
-	if err := s.db.SetSetting(countersKey, string(b)); err == nil {
-		s.lastSavedCounters = string(b)
+	if err := s.db.SetSetting(countersKey, string(b)); err != nil {
+		log.Printf("status: persist counters: %v", err)
+		return
 	}
+	s.lastSavedCounters = string(b)
 }
 
 // metrics holds process counters exposed at /metrics in Prometheus text format.
@@ -62,6 +69,24 @@ type metrics struct {
 	reqDurNs  atomic.Int64 // summed pull-request wall time
 	pushReq   atomic.Int64 // push-API requests
 	pushDurNs atomic.Int64 // summed push-request wall time
+	// openConns is a gauge, not a counter: never persisted, so not in defs().
+	openConns atomic.Int64
+	// fsckBad is the last consistency pass's bad chunk + broken path count.
+	// A gauge: it describes the store now, and a pass that finds nothing
+	// resets it to zero.
+	fsckBad atomic.Int64
+}
+
+// trackConn is the listener's ConnState hook. Every open connection holds a
+// goroutine, and idle keep-alive ones stay open for the whole IdleTimeout, so
+// a leak check has to tell those apart from goroutines nothing is waiting on.
+func (m *metrics) trackConn(_ net.Conn, st http.ConnState) {
+	switch st {
+	case http.StateNew:
+		m.openConns.Add(1)
+	case http.StateClosed, http.StateHijacked:
+		m.openConns.Add(-1)
+	}
 }
 
 // counterDef ties a Prometheus name to its backing atomic. counters(),
@@ -128,10 +153,11 @@ func (m *metrics) restore(snap map[string]int64) {
 	}
 }
 
-// runtimeGauges surfaces the process health signals a leak would show up in
-// (goroutine count, heap, GC). Hand-rolled from the runtime package to keep
-// the zero-runtime-dependency guarantee.
-func runtimeGauges() []struct {
+// gauges surfaces the process health signals a leak would show up in
+// (goroutine count, heap, GC) next to the open connections that legitimately
+// hold goroutines. Hand-rolled from the runtime package to keep the
+// zero-runtime-dependency guarantee.
+func (m *metrics) gauges() []struct {
 	Name, Help string
 	V          int64
 } {
@@ -145,6 +171,8 @@ func runtimeGauges() []struct {
 		{"go_heap_inuse_bytes", "heap bytes in use", int64(ms.HeapInuse)},
 		{"go_sys_bytes", "total bytes obtained from the OS", int64(ms.Sys)},
 		{"go_gc_cycles_total", "completed GC cycles", int64(ms.NumGC)},
+		{"xilo_http_connections_open", "client connections currently open, idle keep-alive ones included", m.openConns.Load()},
+		{"xilo_fsck_bad_chunks", "bad chunks and broken paths the last background fsck pass found", m.fsckBad.Load()},
 	}
 }
 
@@ -154,7 +182,7 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	// config) or a signed-in owner (the dashboard, a human).
 	if !s.db.AuthorizeAdmin(extractToken(r), time.Now().Unix()) {
 		if u := s.currentUser(r); u == nil || !u.Superadmin() {
-			w.Header().Set("WWW-Authenticate", `Bearer realm="xilo"`)
+			w.Header().Set(api.HeaderWWWAuthenticate, `Bearer realm="xilo"`)
 			http.Error(w, "admin token or owner session required", http.StatusUnauthorized)
 			return
 		}
@@ -165,17 +193,17 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 		for _, c := range m.counters() {
 			out[c.Name] = c.V
 		}
-		for _, g := range runtimeGauges() {
+		for _, g := range m.gauges() {
 			out[g.Name] = g.V
 		}
 		jsonOut(w, out)
 		return
 	}
-	w.Header().Set("Content-Type", "text/plain; version=0.0.4")
+	w.Header().Set(api.HeaderContentType, "text/plain; version=0.0.4")
 	for _, c := range m.counters() {
 		fmt.Fprintf(w, "# HELP %s %s\n# TYPE %s counter\n%s %d\n", c.Name, c.Help, c.Name, c.Name, c.V)
 	}
-	for _, g := range runtimeGauges() {
+	for _, g := range m.gauges() {
 		fmt.Fprintf(w, "# HELP %s %s\n# TYPE %s gauge\n%s %d\n", g.Name, g.Help, g.Name, g.Name, g.V)
 	}
 }

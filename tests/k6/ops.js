@@ -15,7 +15,7 @@ import http from "k6/http";
 import crypto from "k6/crypto";
 import { check, fail } from "k6";
 import { Counter } from "k6/metrics";
-import { BASE, ACCOUNT, ADMIN_PASSWORD, chunkBytes, storePathFor, waitHealthy, adminLogin, setContext } from "./lib.js";
+import { BASE, ACCOUNT, ADMIN_PASSWORD, chunkBytes, storePathFor, fingerprintDigest, waitHealthy, adminLogin, setContext } from "./lib.js";
 
 // A thrown assertion aborts the iteration without failing the run: every
 // check that had already passed still counts, the ones after it never run,
@@ -36,6 +36,8 @@ export const options = {
 const ADMIN = ADMIN_PASSWORD;
 // The account every cache in this suite lives under.
 const NS = ACCOUNT;
+const keyNamed = (cache, gen) => new RegExp(`(?:^|[\\s>"'])[^/:\\s"'<>]+/${NS}/${cache}-${gen}:`);
+const sigBy = (cache, gen) => new RegExp(`\nSig: [^/:\\s]+/${NS}/${cache}-${gen}:`);
 
 // This suite deliberately provokes 4xxs; correctness is asserted via checks.
 http.setResponseCallback(http.expectedStatuses({ min: 200, max: 499 }));
@@ -162,7 +164,7 @@ export default function () {
   must(res, "create cache priv", okOrFlash);
 
   res = http.get(`${BASE}/admin/cache/${NS}/pub`);
-  must(res, "cache detail shows pubkey", (r) => r.status === 200 && r.body.includes("pub:"));
+  must(res, "cache detail shows pubkey", (r) => r.status === 200 && keyNamed("pub", 1).test(r.body));
   res = http.get(`${BASE}/admin/status`);
   must(res, "status page", (r) => r.status === 200);
   res = http.get(`${BASE}/admin/status/data?range=1h`);
@@ -225,7 +227,7 @@ export default function () {
   must(res, "api config", (r) => {
     const cfg = JSON.parse(r.body);
     return r.status === 200 && cfg.minSize > 0 && cfg.avgSize >= cfg.minSize && cfg.maxSize >= cfg.avgSize &&
-      cfg.publicKey.startsWith("pub:") && cfg.public === true;
+      keyNamed("pub", 1).test(cfg.publicKey) && cfg.public === true;
   });
 
   // get-missing-chunks before upload: both missing
@@ -306,22 +308,28 @@ export default function () {
   must(res, "chunk-filter rejects pull-only token", (r) => r.status === 401);
 
   // ---------- path adoption ----------
-  // A NAR hash sent with get-missing-paths lets the server copy an identical
+  // A path's fingerprint sent with get-missing-paths lets the server copy an identical
   // path from another cache on the same backend: no upload, and the adopting
   // cache serves the real bytes afterwards.
   res = http.post(`${BASE}/admin/caches`, { name: "adopt", namespace: NS, priority: "40" });
   must(res, "create cache adopt", okOrFlash);
   const adoptTok = createToken("k6-adopt", ["push", "pull"], "adopt");
   const adoptURL = `${BASE}/c/${NS}/adopt/api/get-missing-paths`;
+  const fingerprint = fingerprintDigest(storePathFor(seed), narHex, 131072, []);
   const adoptHdrs = Object.assign({ "Content-Type": "application/json" }, bearer(adoptTok));
 
   res = http.post(adoptURL, JSON.stringify({ hashes: [storeHash] }), { headers: adoptHdrs });
-  must(res, "path missing without a narHash", (r) =>
+  must(res, "path missing without a fingerprint", (r) =>
     r.status === 200 && (JSON.parse(r.body).missing || []).length === 1);
   res = http.post(adoptURL,
-    JSON.stringify({ hashes: [storeHash], paths: [{ hash: storeHash, narHash: `sha256:${narHex}` }] }),
+    JSON.stringify({ hashes: [storeHash], paths: [{ hash: storeHash, fingerprint: fingerprintDigest(storePathFor(seed), narHex, 131072, ["planted"]) }] }),
     { headers: adoptHdrs });
-  must(res, "path adopted with a narHash", (r) =>
+  must(res, "path with other references not adopted", (r) =>
+    r.status === 200 && (JSON.parse(r.body).missing || []).length === 1);
+  res = http.post(adoptURL,
+    JSON.stringify({ hashes: [storeHash], paths: [{ hash: storeHash, fingerprint }] }),
+    { headers: adoptHdrs });
+  must(res, "path adopted with its fingerprint", (r) =>
     r.status === 200 && (JSON.parse(r.body).missing || []).length === 0);
   res = http.get(`${BASE}/c/${NS}/adopt/nar/${storeHash}.nar`,
     { headers: { "Accept-Encoding": "identity" }, responseType: "binary" });
@@ -329,12 +337,12 @@ export default function () {
     r.status === 200 && r.body.byteLength === 131072 && crypto.sha256(r.body, "hex") === narHex);
   res = http.get(`${BASE}/c/${NS}/adopt/${storeHash}.narinfo`);
   must(res, "adopted narinfo signed by the adopting cache", (r) =>
-    r.status === 200 && r.body.includes("Sig: adopt:"));
-  // A NAR hash that doesn't match what's stored must not adopt anything.
+    r.status === 200 && sigBy("adopt", 1).test(r.body));
+  // A fingerprint that names nothing stored must not adopt anything.
   res = http.post(adoptURL,
     JSON.stringify({
       hashes: ["0000000000000000000000000000000b"],
-      paths: [{ hash: "0000000000000000000000000000000b", narHash: `sha256:${narHex}` }],
+      paths: [{ hash: "0000000000000000000000000000000b", fingerprint }],
     }),
     { headers: adoptHdrs });
   must(res, "unknown path not adopted", (r) =>
@@ -348,7 +356,7 @@ export default function () {
     r.body.includes(`URL: nar/${storeHash}.nar`) &&
     r.body.includes("NarSize: 131072") &&
     r.body.includes("Compression: none") &&
-    r.body.includes("Sig: pub:") &&
+    sigBy("pub", 1).test(r.body) &&
     r.headers["Cache-Control"].includes("immutable") &&
     // content-derived ETag (survives re-push upserts + key rotation)
     r.headers["Etag"].length > 10);
@@ -437,7 +445,7 @@ export default function () {
   res = http.get(`${c("pub")}/nix-cache-info`);
   must(res, "priority applied", (r) => r.body.includes("Priority: 30"));
 
-  // key rotation: pubkey must change, old narinfo re-signed with new key name
+  // key rotation: pubkey must change, old narinfo re-signed under the next key generation
   const keyBefore = String(http.get(`${c("pub")}/api/config`, { headers: bearer(pushTok) }).body);
   res = http.post(`${BASE}/admin/cache/${NS}/pub/rotate`);
   must(res, "rotate key", (r) => r.status === 200);
@@ -446,7 +454,7 @@ export default function () {
     JSON.parse(keyBefore).publicKey !== JSON.parse(keyAfter).publicKey);
   res = http.get(`${c("pub")}/${storeHash}.narinfo`);
   must(res, "narinfo re-signed after rotate", (r) =>
-    r.status === 200 && r.body.includes(`Sig: pub:`));
+    r.status === 200 && sigBy("pub", 2).test(r.body));
 
   // GC via dashboard button: nothing referenced should vanish
   res = http.post(`${BASE}/admin/gc`);
@@ -513,10 +521,14 @@ export default function () {
 
   // ---------- account email ----------
   res = http.post(`${BASE}/admin/account/email`, { email: "ops@example.com" });
-  must(res, "set account email", (r) => r.status === 200);
+  must(res, "email change needs the password", (r) => !String(r.body).includes("ops@example.com"));
+  res = http.post(`${BASE}/admin/account/email`, { current: ADMIN, email: "ops@example.com" });
+  must(res, "set account email", (r) => r.status === 200 && String(r.body).includes("ops@example.com"));
 
   // ---------- TOTP 2FA full cycle ----------
   res = http.post(`${BASE}/admin/account/totp/enroll`);
+  must(res, "totp enroll needs the password", (r) => !/<code[^>]*>[A-Z2-7]{16,}<\/code>/.test(r.body));
+  res = http.post(`${BASE}/admin/account/totp/enroll`, { current: ADMIN });
   must(res, "totp enroll shows secret", (r) => r.status === 200 && /<code[^>]*>[A-Z2-7]{16,}<\/code>/.test(r.body));
   const secret = String(res.body).match(/<code[^>]*>([A-Z2-7]{16,})<\/code>/)[1];
   res = http.post(`${BASE}/admin/account/totp/enable`, { code: "000000" });

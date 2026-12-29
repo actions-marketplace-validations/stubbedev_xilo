@@ -55,12 +55,12 @@ func fakeNix(t *testing.T, pathInfoJSON string, nars map[string][]byte) {
 exec cat "$XILO_TEST_NARDIR/$(basename "$2")"`)
 	// Isolate the client state cache (manifests, filters) per test: the real one
 	// lives in the user cache dir and would leak between tests and runs.
-	t.Setenv("XILO_CACHE_DIR", filepath.Join(dir, "state"))
+	t.Setenv(EnvCacheDir, filepath.Join(dir, "state"))
 	// These tests hand the client store paths that exist only as canned bytes
 	// behind the fake nix-store, so they exercise the external dumper. The
 	// in-process serializer is covered against real trees (internal/nar, and
 	// TestPushRealTree* below).
-	t.Setenv("XILO_EXTERNAL_DUMP", "1")
+	t.Setenv(EnvExternalDump, "1")
 	t.Setenv("XILO_TEST_PATHINFO", filepath.Join(dir, "pathinfo.json"))
 	t.Setenv("XILO_TEST_NARDIR", narDir)
 	t.Setenv("XILO_TEST_DUMPLOG", filepath.Join(dir, "dumplog"))
@@ -90,6 +90,8 @@ type fakeServer struct {
 	haveChunks map[string]bool
 
 	failChunkPut      bool
+	failChunks        map[string]bool
+	afterPathPut      func(api.PathReq)
 	failPathPut       bool
 	failMissingChunks bool
 
@@ -184,7 +186,7 @@ func newFakeServer(t *testing.T, cfg api.ConfigResp) *fakeServer {
 
 func (f *fakeServer) handle(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
-	f.auths[r.Header.Get("Authorization")] = true
+	f.auths[r.Header.Get(api.HeaderAuthorization)] = true
 	f.mu.Unlock()
 
 	rest, ok := strings.CutPrefix(r.URL.Path, "/c/c/api/")
@@ -242,7 +244,7 @@ func (f *fakeServer) handle(w http.ResponseWriter, r *http.Request) {
 		}
 		json.NewEncoder(w).Encode(api.MissingResp{Missing: missing})
 	case strings.HasPrefix(rest, "chunk/"):
-		if f.failChunkPut {
+		if f.failChunkPut || f.failChunks[strings.TrimPrefix(rest, "chunk/")] {
 			http.Error(w, "chunk store on fire", http.StatusInternalServerError)
 			return
 		}
@@ -257,14 +259,14 @@ func (f *fakeServer) handle(w http.ResponseWriter, r *http.Request) {
 	case rest == "chunk-filter":
 		f.mu.Lock()
 		f.filterAsked++
-		f.filterEtags = append(f.filterEtags, r.Header.Get("If-None-Match"))
+		f.filterEtags = append(f.filterEtags, r.Header.Get(api.HeaderIfNoneMatch))
 		f.mu.Unlock()
 		if f.filter == nil {
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
-		w.Header().Set("ETag", f.filterETag)
-		if r.Header.Get("If-None-Match") == f.filterETag && f.filterETag != "" {
+		w.Header().Set(api.HeaderETag, f.filterETag)
+		if r.Header.Get(api.HeaderIfNoneMatch) == f.filterETag && f.filterETag != "" {
 			w.WriteHeader(http.StatusNotModified)
 			return
 		}
@@ -287,7 +289,7 @@ func (f *fakeServer) handle(w http.ResponseWriter, r *http.Request) {
 		}
 		f.mu.Unlock()
 		if conflict {
-			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set(api.HeaderContentType, api.MediaJSON)
 			w.WriteHeader(http.StatusConflict)
 			json.NewEncoder(w).Encode(api.MissingResp{Missing: f.conflictMissing})
 			return
@@ -295,6 +297,9 @@ func (f *fakeServer) handle(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		f.paths = append(f.paths, p)
 		f.mu.Unlock()
+		if f.afterPathPut != nil {
+			f.afterPathPut(p)
+		}
 	default:
 		http.Error(w, "unknown endpoint "+rest, http.StatusNotFound)
 	}
@@ -336,7 +341,7 @@ func newTestClient(f *fakeServer, token string, jobs int) *Client {
 
 func TestPushSmallWholeNar(t *testing.T) {
 	nar := []byte("small nar contents")
-	fakeNix(t, pathInfoJSON(t, []pathInfo{{Path: pathSmall, NarHash: "sha256:x", NarSize: uint64(len(nar))}}),
+	fakeNix(t, pathInfoJSON(t, []pathInfo{{Path: pathSmall, NarHash: narHashX, NarSize: uint64(len(nar))}}),
 		map[string][]byte{"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-small": nar})
 	f := newFakeServer(t, baseCfg())
 
@@ -353,7 +358,7 @@ func TestPushSmallWholeNar(t *testing.T) {
 		t.Fatalf("paths = %d, want 1", len(f.paths))
 	}
 	p := f.paths[0]
-	if p.StorePath != pathSmall || p.NarHash != "sha256:x" || p.NarSize != uint64(len(nar)) ||
+	if p.StorePath != pathSmall || p.NarHash != narHashX || p.NarSize != uint64(len(nar)) ||
 		len(p.Chunks) != 1 || p.Chunks[0] != wantHash {
 		t.Fatalf("bad PathReq: %+v", p)
 	}
@@ -368,7 +373,7 @@ func TestPushSmallWholeNar(t *testing.T) {
 
 func TestPushSmallChunkAlreadyPresent(t *testing.T) {
 	nar := []byte("already there")
-	fakeNix(t, pathInfoJSON(t, []pathInfo{{Path: pathSmall, NarHash: "sha256:x", NarSize: uint64(len(nar))}}),
+	fakeNix(t, pathInfoJSON(t, []pathInfo{{Path: pathSmall, NarHash: narHashX, NarSize: uint64(len(nar))}}),
 		map[string][]byte{"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-small": nar})
 	f := newFakeServer(t, baseCfg())
 	f.haveChunks = map[string]bool{chunk.Hash(nar): true}
@@ -387,7 +392,7 @@ func TestPushSmallChunkAlreadyPresent(t *testing.T) {
 
 func TestPushChunkedNar(t *testing.T) {
 	nar := randBytes(8 << 10) // > NarThreshold(512) -> chunked path
-	fakeNix(t, pathInfoJSON(t, []pathInfo{{Path: pathBig, NarHash: "sha256:y", NarSize: uint64(len(nar))}}),
+	fakeNix(t, pathInfoJSON(t, []pathInfo{{Path: pathBig, NarHash: narHashY, NarSize: uint64(len(nar))}}),
 		map[string][]byte{"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-big": nar})
 	f := newFakeServer(t, baseCfg())
 
@@ -441,7 +446,7 @@ func TestPushChunkedNar(t *testing.T) {
 
 func TestPushChunkedAllChunksPresent(t *testing.T) {
 	nar := randBytes(4 << 10)
-	fakeNix(t, pathInfoJSON(t, []pathInfo{{Path: pathBig, NarHash: "sha256:y", NarSize: uint64(len(nar))}}),
+	fakeNix(t, pathInfoJSON(t, []pathInfo{{Path: pathBig, NarHash: narHashY, NarSize: uint64(len(nar))}}),
 		map[string][]byte{"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-big": nar})
 	f := newFakeServer(t, baseCfg())
 	all := map[string]bool{}
@@ -464,7 +469,7 @@ func TestPushChunkedAllChunksPresent(t *testing.T) {
 }
 
 func TestPushEverythingCached(t *testing.T) {
-	fakeNix(t, pathInfoJSON(t, []pathInfo{{Path: pathSmall, NarHash: "sha256:x", NarSize: 1}}), nil)
+	fakeNix(t, pathInfoJSON(t, []pathInfo{{Path: pathSmall, NarHash: narHashX, NarSize: 1}}), nil)
 	f := newFakeServer(t, baseCfg())
 	f.srv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/config") {
@@ -485,7 +490,7 @@ func TestPushEverythingCached(t *testing.T) {
 
 func TestPushDryRun(t *testing.T) {
 	nar := []byte("data")
-	fakeNix(t, pathInfoJSON(t, []pathInfo{{Path: pathSmall, NarHash: "sha256:x", NarSize: uint64(len(nar))}}),
+	fakeNix(t, pathInfoJSON(t, []pathInfo{{Path: pathSmall, NarHash: narHashX, NarSize: uint64(len(nar))}}),
 		map[string][]byte{"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-small": nar})
 	f := newFakeServer(t, baseCfg())
 
@@ -502,8 +507,8 @@ func TestPushDryRun(t *testing.T) {
 func TestPushUpstreamSignedSkipped(t *testing.T) {
 	nar := []byte("mine")
 	infos := []pathInfo{
-		{Path: pathSmall, NarHash: "sha256:x", NarSize: uint64(len(nar))},
-		{Path: pathBig, NarHash: "sha256:y", NarSize: 1, Signatures: []string{"cache.nixos.org-1:zzz"}},
+		{Path: pathSmall, NarHash: narHashX, NarSize: uint64(len(nar))},
+		{Path: pathBig, NarHash: narHashY, NarSize: 1, Signatures: []string{"cache.nixos.org-1:zzz"}},
 	}
 	fakeNix(t, pathInfoJSON(t, infos),
 		map[string][]byte{"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-small": nar})
@@ -526,7 +531,7 @@ func TestPushUpstreamSignedSkipped(t *testing.T) {
 
 func TestPushChunkUploadFailurePropagates(t *testing.T) {
 	nar := randBytes(8 << 10)
-	fakeNix(t, pathInfoJSON(t, []pathInfo{{Path: pathBig, NarHash: "sha256:y", NarSize: uint64(len(nar))}}),
+	fakeNix(t, pathInfoJSON(t, []pathInfo{{Path: pathBig, NarHash: narHashY, NarSize: uint64(len(nar))}}),
 		map[string][]byte{"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-big": nar})
 	f := newFakeServer(t, baseCfg())
 	f.failChunkPut = true
@@ -546,7 +551,7 @@ func TestPushChunkUploadFailurePropagates(t *testing.T) {
 
 func TestPushPathPutFailure(t *testing.T) {
 	nar := []byte("x")
-	fakeNix(t, pathInfoJSON(t, []pathInfo{{Path: pathSmall, NarHash: "sha256:x", NarSize: uint64(len(nar))}}),
+	fakeNix(t, pathInfoJSON(t, []pathInfo{{Path: pathSmall, NarHash: narHashX, NarSize: uint64(len(nar))}}),
 		map[string][]byte{"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-small": nar})
 	f := newFakeServer(t, baseCfg())
 	f.failPathPut = true
@@ -588,7 +593,7 @@ func TestPushNixPathInfoError(t *testing.T) {
 }
 
 func TestPushMissingEndpointError(t *testing.T) {
-	fakeNix(t, pathInfoJSON(t, []pathInfo{{Path: pathSmall, NarHash: "sha256:x", NarSize: 1}}), nil)
+	fakeNix(t, pathInfoJSON(t, []pathInfo{{Path: pathSmall, NarHash: narHashX, NarSize: 1}}), nil)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/config") {
 			json.NewEncoder(w).Encode(baseCfg())
@@ -652,14 +657,14 @@ func TestLoadConfigBadJSON(t *testing.T) {
 
 func TestURLBuilding(t *testing.T) {
 	c := NewClient("http://host:1234///", "mycache", "", 0)
-	if got := c.url("api", "chunk", "abc"); got != "http://host:1234/c/mycache/api/chunk/abc" {
+	if got := c.url(api.RouteChunk, "abc"); got != "http://host:1234/c/mycache/api/chunk/abc" {
 		t.Fatalf("url = %q", got)
 	}
 }
 
 func TestPushDryRunVerbose(t *testing.T) {
 	nar := []byte("data")
-	fakeNix(t, pathInfoJSON(t, []pathInfo{{Path: pathSmall, NarHash: "sha256:x", NarSize: uint64(len(nar))}}),
+	fakeNix(t, pathInfoJSON(t, []pathInfo{{Path: pathSmall, NarHash: narHashX, NarSize: uint64(len(nar))}}),
 		map[string][]byte{"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-small": nar})
 	f := newFakeServer(t, baseCfg())
 
@@ -687,7 +692,7 @@ func TestPushDryRunVerbose(t *testing.T) {
 
 func TestPushWholeDumpError(t *testing.T) {
 	// path-info reports the path, but nix-store --dump fails (no canned NAR)
-	fakeNix(t, pathInfoJSON(t, []pathInfo{{Path: pathSmall, NarHash: "sha256:x", NarSize: 1}}), nil)
+	fakeNix(t, pathInfoJSON(t, []pathInfo{{Path: pathSmall, NarHash: narHashX, NarSize: 1}}), nil)
 	f := newFakeServer(t, baseCfg())
 
 	c := newTestClient(f, "", 0)
@@ -699,7 +704,7 @@ func TestPushWholeDumpError(t *testing.T) {
 
 func TestPushChunkedDumpError(t *testing.T) {
 	// NarSize above threshold forces the chunked path; the dump itself fails.
-	fakeNix(t, pathInfoJSON(t, []pathInfo{{Path: pathBig, NarHash: "sha256:y", NarSize: 9999}}), nil)
+	fakeNix(t, pathInfoJSON(t, []pathInfo{{Path: pathBig, NarHash: narHashY, NarSize: 9999}}), nil)
 	f := newFakeServer(t, baseCfg())
 
 	c := newTestClient(f, "", 0)
@@ -733,7 +738,7 @@ func TestPushNixBinaryNotFound(t *testing.T) {
 
 func TestPushWholeChunkPutFailure(t *testing.T) {
 	nar := []byte("small")
-	fakeNix(t, pathInfoJSON(t, []pathInfo{{Path: pathSmall, NarHash: "sha256:x", NarSize: uint64(len(nar))}}),
+	fakeNix(t, pathInfoJSON(t, []pathInfo{{Path: pathSmall, NarHash: narHashX, NarSize: uint64(len(nar))}}),
 		map[string][]byte{"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-small": nar})
 	f := newFakeServer(t, baseCfg())
 	f.failChunkPut = true
@@ -773,8 +778,8 @@ func TestPushDumpsEachPathExactlyOnce(t *testing.T) {
 	small := []byte("small nar contents")
 	big := randBytes(8 << 10)
 	fakeNix(t, pathInfoJSON(t, []pathInfo{
-		{Path: pathSmall, NarHash: "sha256:x", NarSize: uint64(len(small))},
-		{Path: pathBig, NarHash: "sha256:y", NarSize: uint64(len(big))},
+		{Path: pathSmall, NarHash: narHashX, NarSize: uint64(len(small))},
+		{Path: pathBig, NarHash: narHashY, NarSize: uint64(len(big))},
 	}), map[string][]byte{
 		"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-small": small,
 		"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-big":   big,
@@ -800,7 +805,7 @@ func TestPushDumpsEachPathExactlyOnce(t *testing.T) {
 // cross the wire, and missing-chunk queries must arrive in bounded windows.
 func TestPushChunkedMostChunksPresent(t *testing.T) {
 	nar := randBytes(64 << 10) // ~256 chunks at AvgSize 256 -> several windows
-	fakeNix(t, pathInfoJSON(t, []pathInfo{{Path: pathBig, NarHash: "sha256:y", NarSize: uint64(len(nar))}}),
+	fakeNix(t, pathInfoJSON(t, []pathInfo{{Path: pathBig, NarHash: narHashY, NarSize: uint64(len(nar))}}),
 		map[string][]byte{"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-big": nar})
 	f := newFakeServer(t, baseCfg())
 
@@ -863,7 +868,7 @@ func TestPushChunkedMostChunksPresent(t *testing.T) {
 func TestPushChunkedDuplicateChunks(t *testing.T) {
 	block := randBytes(3 << 10)
 	nar := bytes.Repeat(block, 8)
-	fakeNix(t, pathInfoJSON(t, []pathInfo{{Path: pathBig, NarHash: "sha256:y", NarSize: uint64(len(nar))}}),
+	fakeNix(t, pathInfoJSON(t, []pathInfo{{Path: pathBig, NarHash: narHashY, NarSize: uint64(len(nar))}}),
 		map[string][]byte{"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-big": nar})
 	f := newFakeServer(t, baseCfg())
 
@@ -903,7 +908,7 @@ func TestPushChunkedDuplicateChunks(t *testing.T) {
 // error (and, via runDump, kill the dump subprocess).
 func TestPushMissingChunksEndpointError(t *testing.T) {
 	nar := randBytes(8 << 10)
-	fakeNix(t, pathInfoJSON(t, []pathInfo{{Path: pathBig, NarHash: "sha256:y", NarSize: uint64(len(nar))}}),
+	fakeNix(t, pathInfoJSON(t, []pathInfo{{Path: pathBig, NarHash: narHashY, NarSize: uint64(len(nar))}}),
 		map[string][]byte{"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-big": nar})
 	f := newFakeServer(t, baseCfg())
 	f.failMissingChunks = true
@@ -925,7 +930,7 @@ func TestPushMissingChunksEndpointError(t *testing.T) {
 // must error out and kill the dump before the marker is written.
 func TestPushUploadFailureStopsDumpMidStream(t *testing.T) {
 	nar := randBytes(128 << 10)
-	fakeNix(t, pathInfoJSON(t, []pathInfo{{Path: pathBig, NarHash: "sha256:y", NarSize: uint64(len(nar))}}),
+	fakeNix(t, pathInfoJSON(t, []pathInfo{{Path: pathBig, NarHash: narHashY, NarSize: uint64(len(nar))}}),
 		map[string][]byte{"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-big": nar})
 	dir := t.TempDir()
 	marker := filepath.Join(dir, "dump-completed")

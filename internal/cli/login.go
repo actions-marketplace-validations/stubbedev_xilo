@@ -2,11 +2,17 @@ package cli
 
 import (
 	"fmt"
+	"net"
 	"os"
 	"strings"
 
 	"github.com/spf13/cobra"
 )
+
+func sendsCleartext(server string) bool {
+	id, ok := parseServer(server)
+	return ok && id.scheme == "http" && id.host != "localhost" && !net.ParseIP(id.host).IsLoopback()
+}
 
 func loginCmd() *cobra.Command {
 	var token, name, cache string
@@ -20,18 +26,24 @@ func loginCmd() *cobra.Command {
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if token == "" {
-				token = os.Getenv("XILO_TOKEN")
+				token = os.Getenv(envToken)
 			}
 			cc := loadClientConfig()
 			if cc.Servers == nil {
 				cc.Servers = map[string]serverProfile{}
 			}
 			p := cc.Servers[name]
-			p.URL = strings.TrimRight(args[0], "/")
+			newURL := strings.TrimRight(args[0], "/")
+			if token == "" && p.Token != "" && !sameServer(p.URL, newURL) {
+				// The saved token is a credential for the old server; keeping
+				// it would send it to the new one on every later command.
+				p.Token = ""
+				fmt.Fprintln(os.Stderr, styleDim("note: dropped the token saved for "+p.URL+" — pass --token to save one for "+newURL))
+			}
+			p.URL = newURL
 			// A token sent over plain HTTP to a non-local host travels in
 			// cleartext (Authorization: Bearer). Warn; don't block (local dev).
-			if token != "" && strings.HasPrefix(p.URL, "http://") &&
-				!strings.Contains(p.URL, "localhost") && !strings.Contains(p.URL, "127.0.0.1") && !strings.Contains(p.URL, "[::1]") {
+			if token != "" && sendsCleartext(p.URL) {
 				fmt.Fprintln(os.Stderr, styleDim("warning: http:// sends your token in cleartext — use https:// for remote servers"))
 			}
 			if token != "" {
@@ -62,7 +74,7 @@ func loginCmd() *cobra.Command {
 		},
 	}
 	c.Flags().StringVar(&token, "token", "", "token to save (env XILO_TOKEN)")
-	c.Flags().StringVar(&name, "name", "default", "profile name")
+	c.Flags().StringVar(&name, "name", defaultProfile, "profile name")
 	c.Flags().StringVar(&cache, "cache", "", "default push/use target on this server (ns/cache)")
 	c.Flags().BoolVar(&makeDefault, "default", false, "make this the default profile")
 	return c

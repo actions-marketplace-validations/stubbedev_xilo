@@ -1,9 +1,13 @@
 package server
 
 import (
+	"context"
 	"net/url"
 	"testing"
 	"time"
+
+	"github.com/stubbedev/xilo/internal/server/views"
+	"github.com/stubbedev/xilo/internal/store"
 )
 
 // TestInstanceRules pins the two rules with teeth — a token cannot outlive the
@@ -21,13 +25,13 @@ func TestInstanceRules(t *testing.T) {
 
 	// A sysadmin sets a ceiling of 30 days on token life and 7 days of
 	// retention for new caches.
-	_, b := postFlash(t, c, ts.URL+"/admin/settings/rules", url.Values{
-		"max_token_ttl_value":     {"30"},
-		"max_token_ttl_unit":      {"d"},
-		"default_retention_value": {"7"},
-		"default_retention_unit":  {"d"},
-		"instance_cap_value":      {"5"},
-		"instance_cap_unit":       {"GiB"},
+	_, b := postFlash(t, c, ts.URL+views.RouteSettingsRules, url.Values{
+		store.SettingMaxTokenTTL + views.SuffixValue:    {"30"},
+		store.SettingMaxTokenTTL + views.SuffixUnit:     {"d"},
+		store.SettingCacheRetention + views.SuffixValue: {"7"},
+		store.SettingCacheRetention + views.SuffixUnit:  {"d"},
+		views.FieldInstanceCap + views.SuffixValue:      {"5"},
+		views.FieldInstanceCap + views.SuffixUnit:       {"GiB"},
 	})
 	if !contains(b, "aved") {
 		t.Fatalf("saving rules: %.120q", b)
@@ -48,7 +52,7 @@ func TestInstanceRules(t *testing.T) {
 		t.Errorf("short token rewritten: %d want %d", got, shorter)
 	}
 
-	if got := srv.defaultRetention(); got != 7*86400 {
+	if got := srv.db.SettingInt(store.SettingCacheRetention); got != 7*86400 {
 		t.Errorf("default retention = %d want %d", got, 7*86400)
 	}
 	if got := srv.instanceCap(); got != 5<<30 {
@@ -56,14 +60,14 @@ func TestInstanceRules(t *testing.T) {
 	}
 
 	// A cache created with no retention of its own inherits the rule.
-	resp, err := c.PostForm(ts.URL+"/admin/caches", url.Values{
-		"namespace": {"admin"}, "name": {"ruled"}, "priority": {"40"},
+	resp, err := c.PostForm(ts.URL+views.RouteCaches, url.Values{
+		views.FieldNamespace: {adminName}, views.FieldName: {"ruled"}, views.FieldPriority: {"40"},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	resp.Body.Close()
-	cache, err := db.GetCache("admin", "ruled")
+	cache, err := db.GetCache(context.Background(), "admin", "ruled")
 	if err != nil {
 		t.Fatalf("GetCache: %v", err)
 	}
@@ -72,11 +76,11 @@ func TestInstanceRules(t *testing.T) {
 	}
 
 	// Clearing the fields removes the rules.
-	postFlash(t, c, ts.URL+"/admin/settings/rules", url.Values{})
+	postFlash(t, c, ts.URL+views.RouteSettingsRules, url.Values{})
 	if got := srv.capTokenExpiry(0); got != 0 {
 		t.Errorf("cleared ceiling still caps: %d", got)
 	}
-	if got := srv.defaultRetention(); got != 0 {
+	if got := srv.db.SettingInt(store.SettingCacheRetention); got != 0 {
 		t.Errorf("cleared retention = %d", got)
 	}
 }

@@ -3,29 +3,56 @@ package server
 import (
 	"context"
 	"io"
+	"math/bits"
 	"sync"
+
+	"github.com/klauspost/compress/zstd"
 
 	"github.com/stubbedev/xilo/internal/store"
 )
 
-// chunkBufPool recycles chunk-sized buffers across requests. Under parallel
-// pulls the prefetch pipeline otherwise allocates (raw + compressed) per
-// chunk and leaves the garbage to GC — pooling keeps steady-state RSS flat.
-var chunkBufPool = sync.Pool{New: func() any { b := make([]byte, 0, 1<<20); return &b }}
+// chunkBufPools recycle chunk-sized buffers across requests, one pool per
+// power-of-two size class. Under parallel pulls the prefetch pipeline otherwise
+// allocates (raw + compressed) per chunk and leaves the garbage to GC.
+var chunkBufPools [chunkBufMaxShift - chunkBufMinShift + 1]sync.Pool
+
+const (
+	chunkBufMinShift = 12
+	chunkBufMaxShift = 22
+)
+
+func chunkBufClass(n int64) (int, bool) {
+	if n > 1<<chunkBufMaxShift {
+		return 0, false
+	}
+	return max(bits.Len64(uint64(max(n, 1)-1)), chunkBufMinShift) - chunkBufMinShift, true
+}
 
 func getChunkBuf(capHint int64) []byte {
-	b := *(chunkBufPool.Get().(*[]byte))
-	if int64(cap(b)) < capHint {
+	class, ok := chunkBufClass(capHint)
+	if !ok {
 		return make([]byte, 0, capHint)
 	}
-	return b[:0]
+	if b, ok := chunkBufPools[class].Get().(*[]byte); ok {
+		return (*b)[:0]
+	}
+	return make([]byte, 0, 1<<(class+chunkBufMinShift))
 }
 
 func putChunkBuf(b []byte) {
-	if cap(b) > 4<<20 { // don't hoard oversized one-offs
+	class, ok := chunkBufClass(int64(cap(b)))
+	if !ok || cap(b) != 1<<(class+chunkBufMinShift) {
 		return
 	}
-	chunkBufPool.Put(&b)
+	chunkBufPools[class].Put(&b)
+}
+
+func decodedSizeHint(frame []byte, limit int64) int64 {
+	var h zstd.Header
+	if h.Decode(frame) != nil || !h.HasFCS {
+		return 0
+	}
+	return int64(min(h.FrameContentSize, uint64(limit)))
 }
 
 // fetchChunk gets one compressed chunk from storage and decompresses it.
@@ -53,7 +80,7 @@ func (s *Server) fetchChunkRaw(ctx context.Context, ref store.ChunkRef) ([]byte,
 		return nil, err
 	}
 	defer rc.Close()
-	buf, err := readAllInto(getChunkBuf(ref.CSize), rc)
+	buf, err := readAllInto(getChunkBuf(ref.CSize+1), rc)
 	if err != nil {
 		putChunkBuf(buf)
 		return nil, err
@@ -79,41 +106,62 @@ func readAllInto(buf []byte, r io.Reader) ([]byte, error) {
 	}
 }
 
+type window struct {
+	depth  int
+	extra  int
+	shared chan struct{}
+}
+
 // eachChunkOrdered fetches+decompresses chunks and calls fn with each raw
-// chunk STRICTLY IN ORDER, while prefetching up to `ahead` chunks
-// concurrently. On S3 this overlaps GET latency instead of paying it serially,
-// and memory stays bounded to ~ahead chunks. Used by both NAR serving and
-// upload verification.
-func (s *Server) eachChunkOrdered(ctx context.Context, refs []store.ChunkRef, ahead int, fn func(raw []byte) error) error {
-	return eachOrdered(ctx, refs, ahead, s.fetchChunk, fn)
+// chunk STRICTLY IN ORDER, while prefetching a window of chunks concurrently.
+// On S3 this overlaps GET latency instead of paying it serially. Used by both
+// NAR serving and upload verification.
+func (s *Server) eachChunkOrdered(ctx context.Context, refs []store.ChunkRef, w window, fn func(raw []byte) error) error {
+	return eachOrdered(ctx, refs, w, s.fetchChunk, fn)
 }
 
 // eachChunkOrderedRaw is eachChunkOrdered without the decompression: chunks
 // are delivered as the stored zstd frames.
-func (s *Server) eachChunkOrderedRaw(ctx context.Context, refs []store.ChunkRef, ahead int, fn func(frame []byte) error) error {
-	return eachOrdered(ctx, refs, ahead, s.fetchChunkRaw, fn)
+func (s *Server) eachChunkOrderedRaw(ctx context.Context, refs []store.ChunkRef, w window, fn func(frame []byte) error) error {
+	return eachOrdered(ctx, refs, w, s.fetchChunkRaw, fn)
 }
 
-func eachOrdered(ctx context.Context, refs []store.ChunkRef, ahead int,
+func eachOrdered(ctx context.Context, refs []store.ChunkRef, w window,
 	fetch func(context.Context, store.ChunkRef) ([]byte, error), fn func([]byte) error) error {
-	if ahead < 1 {
-		ahead = 1
-	}
 	type result struct {
 		data []byte
 		err  error
 	}
 	results := make([]chan result, len(refs))
-	launch := func(i int) {
-		results[i] = make(chan result, 1)
-		go func(i int) {
-			data, err := fetch(ctx, refs[i])
-			results[i] <- result{data, err}
-		}(i)
+	depth := max(w.depth, 1)
+	borrowed, next := 0, 0
+	defer func() {
+		for range borrowed {
+			<-w.shared
+		}
+	}()
+	fill := func(delivered int) {
+		for next < len(refs) {
+			if next-delivered >= depth+borrowed {
+				if borrowed >= w.extra {
+					return
+				}
+				select {
+				case w.shared <- struct{}{}:
+					borrowed++
+				default:
+					return
+				}
+			}
+			results[next] = make(chan result, 1)
+			go func(i int) {
+				data, err := fetch(ctx, refs[i])
+				results[i] <- result{data, err}
+			}(next)
+			next++
+		}
 	}
-	for i := 0; i < len(refs) && i < ahead; i++ {
-		launch(i)
-	}
+	fill(0)
 	for i := range refs {
 		r := <-results[i]
 		results[i] = nil
@@ -125,21 +173,31 @@ func eachOrdered(ctx context.Context, refs []store.ChunkRef, ahead int,
 		if err != nil {
 			return err
 		}
-		if j := i + ahead; j < len(refs) {
-			launch(j)
-		}
+		fill(i + 1)
 	}
 	return nil
 }
 
-// readAhead is the chunk prefetch depth for serving/verification. Deep
-// prefetch exists to hide per-object GET latency; local disk has none worth
-// hiding, so a shallow window there halves pull-path memory at no throughput
-// cost.
-func (s *Server) readAhead() int {
-	if s.cfg.Storage.Backend == "local" {
-		return 4
+const (
+	remoteAhead = 16
+	sharedAhead = 48
+	localAhead  = 2
+
+	// minProbes is how many existence checks run at once at the least: they hold
+	// no chunk in memory.
+	minProbes = 4
+)
+
+// readAhead is the chunk prefetch window for serving/verification from the
+// named backend. Deep prefetch exists to hide per-read latency; a local disk
+// has none worth hiding, so it reads just the next chunk while one is written:
+// what a stream holds beyond that is only memory. A local root on a network mount is latency-bound like
+// S3 and gets the deep window: at 4 in flight a CIFS-mounted root served a
+// cold NAR at 2.7 MB/s.
+func (s *Server) readAhead(storageName string) window {
+	if !s.stOf(storageName).LatencyBound() {
+		return window{depth: localAhead}
 	}
-	n := max(s.cfg.Parallelism, 4)
-	return n
+	depth := max(s.cfg.Parallelism, 4)
+	return window{depth: depth, extra: max(remoteAhead-depth, 0), shared: s.sharedAhead}
 }

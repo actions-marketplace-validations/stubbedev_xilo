@@ -5,27 +5,39 @@
 package store
 
 import (
+	"crypto/cipher"
 	"database/sql"
 	"errors"
 	"fmt"
+	"os"
 	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
-
-	_ "modernc.org/sqlite"
 )
 
+// ErrClosed is what a write gets once Close has been called.
+var ErrClosed = errors.New("store: closed")
+
 type DB struct {
-	r  *sql.DB // read pool (WAL readers never block on the writer)
-	wr chan wtask
+	r        *sql.DB // read pool (WAL readers never block on the writer)
+	wr       chan wtask
+	wrClosed chan error // the outcome of closing the writer's connection
+	wal      *walIndex
+	// closing is read-held by every write and Version for its whole duration, so
+	// Close waits those out and none starts once closed is set.
+	closing sync.RWMutex
+	closed  bool
 	// pg is set when backed by Postgres: r is a normal concurrent pool and
 	// writes run directly on it (MVCC — no single-writer funnel needed).
 	pg bool
-	// key encrypts sensitive columns and keys token hashes; nil = plaintext.
-	// Derived from the configured database.salt via SetSalt.
-	key []byte
+	// key keys token hashes and aead encrypts sensitive columns; nil =
+	// plaintext. Both derived from the configured database.salt via SetSalt.
+	key          []byte
+	aead         cipher.AEAD
+	keyHost      string
+	singleTenant bool
 	// statsMu guards refreshing, the set of caches whose stored summary is
 	// being recomputed right now (see StatsFor).
 	statsMu    sync.Mutex
@@ -34,6 +46,7 @@ type DB struct {
 	global           Global
 	globalAt         time.Time
 	globalRefreshing atomic.Bool
+	chunks           *chunkGuard
 }
 
 type wtask struct {
@@ -58,19 +71,57 @@ func Open(path string) (*DB, error) { return open(path, 1) }
 // acknowledged push survives power loss, at a per-write latency cost.
 func OpenDurable(path string) (*DB, error) { return open(path, 2) }
 
-func open(path string, sync int) (*DB, error) {
-	dsn := fmt.Sprintf("file:%s%s%d)", path, pragmaBase, sync)
-	w, err := sql.Open("sqlite", dsn)
+const (
+	dbFileMode = 0o600
+
+	walSuffix = "-wal"
+	shmSuffix = "-shm"
+)
+
+// restrictFile makes a database file unreadable to other users before SQLite
+// opens it: it holds signing keys and password hashes. SQLite gives the -wal and
+// -shm files the mode of the main one, but only when it creates them. Group
+// access an operator granted stays.
+func restrictFile(path string) error {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, dbFileMode)
 	if err != nil {
+		return fmt.Errorf("open %s: %w", path, err)
+	}
+	f.Close()
+	var mode os.FileMode
+	for _, name := range []string{path, path + walSuffix, path + shmSuffix} {
+		info, err := os.Stat(name)
+		if name != path && errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("check the mode of %s: %w", name, err)
+		}
+		if name == path {
+			mode = info.Mode().Perm() &^ 0o007
+		}
+		if info.Mode().Perm() == mode {
+			continue
+		}
+		if err := os.Chmod(name, mode); err != nil {
+			return fmt.Errorf("keep other users out of %s: %w", name, err)
+		}
+	}
+	return nil
+}
+
+func open(path string, sync int) (*DB, error) {
+	if err := restrictFile(path); err != nil {
 		return nil, err
 	}
+	connector, err := newStmtConnector(fmt.Sprintf("file:%s%s%d)", path, pragmaBase, sync))
+	if err != nil {
+		return nil, fmt.Errorf("open %s: %w", path, err)
+	}
+	w := sql.OpenDB(connector)
 	w.SetMaxOpenConns(1) // the single writer
 
-	r, err := sql.Open("sqlite", dsn)
-	if err != nil {
-		w.Close()
-		return nil, err
-	}
+	r := sql.OpenDB(connector)
 	// Keep hot reader connections warm instead of churning per request.
 	n := max(4, runtime.NumCPU())
 	r.SetMaxOpenConns(n)
@@ -82,7 +133,13 @@ func open(path string, sync int) (*DB, error) {
 		return nil, err
 	}
 
-	db := &DB{r: r, wr: make(chan wtask)}
+	wal, err := openWALIndex(path)
+	if err != nil {
+		w.Close()
+		r.Close()
+		return nil, err
+	}
+	db := &DB{r: r, wr: make(chan wtask), wrClosed: make(chan error), wal: wal, chunks: newChunkGuard()}
 	go db.writer(w)
 	return db, nil
 }
@@ -103,14 +160,14 @@ func OpenPostgres(dsn string) (*DB, error) {
 		pool.Close()
 		return nil, err
 	}
-	return &DB{r: pool, pg: true}, nil
+	return &DB{r: pool, pg: true, chunks: newChunkGuard()}, nil
 }
 
 func (db *DB) writer(w *sql.DB) {
-	defer w.Close() // the writer goroutine owns w
 	for t := range db.wr {
 		db.runWrite(w, t)
 	}
+	db.wrClosed <- w.Close() // the writer goroutine owns w
 }
 
 // runWrite executes one write task, recovering from a panic inside fn so a
@@ -138,19 +195,17 @@ func (db *DB) runWrite(w *sql.DB, t wtask) {
 }
 
 // write runs fn inside a transaction on the single writer connection. Every
-// mutation in this package goes through here. Safe to call during/after Close:
-// fire-and-forget writers (TouchPath, metrics flush, GC tick) can race
-// shutdown, and a send on the closed channel must degrade to an error, not a
-// process-killing panic.
-func (db *DB) write(fn func(*sql.Tx) error) (err error) {
+// mutation in this package goes through here. Safe to call during and after
+// Close: a write that started before it completes, a later one is ErrClosed.
+func (db *DB) write(fn func(*sql.Tx) error) error {
+	db.closing.RLock()
+	defer db.closing.RUnlock()
+	if db.closed {
+		return ErrClosed
+	}
 	if db.pg {
 		return db.writePG(fn)
 	}
-	defer func() {
-		if recover() != nil {
-			err = errors.New("store: closed")
-		}
-	}()
 	resp := make(chan error, 1)
 	db.wr <- wtask{fn: fn, resp: resp}
 	return <-resp
@@ -176,12 +231,20 @@ func (db *DB) writePG(fn func(*sql.Tx) error) (err error) {
 	return tx.Commit()
 }
 
+// Close waits for the writes already started, then closes the database. Closing
+// it again does nothing.
 func (db *DB) Close() error {
-	if !db.pg {
-		close(db.wr)
+	db.closing.Lock()
+	defer db.closing.Unlock()
+	if db.closed {
+		return nil
 	}
-	err := db.r.Close()
-	return err
+	db.closed = true
+	if db.pg {
+		return db.r.Close()
+	}
+	close(db.wr)
+	return errors.Join(<-db.wrClosed, db.r.Close(), db.wal.Close())
 }
 
 // pgDDL translates the canonical (SQLite-syntax) schema below for Postgres.
@@ -404,6 +467,9 @@ func migrate(w *sql.DB, pg bool) error {
 	}
 	if err := migratePersonalAccounts(w); err != nil {
 		return fmt.Errorf("migrate personal accounts: %w", err)
+	}
+	if _, err := w.Exec(`UPDATE users SET theme='' WHERE theme='catppuccin'`); err != nil {
+		return fmt.Errorf("migrate catppuccin to the default palette: %w", err)
 	}
 	// Heal databases hurt by an earlier ordering bug: the namespace rebuild
 	// used to recreate caches without the storage column added moments before.

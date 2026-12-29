@@ -8,8 +8,10 @@ import (
 	"encoding/hex"
 	"errors"
 	"io"
+	"sync"
 
 	fastcdc "github.com/jotfs/fastcdc-go"
+	"github.com/klauspost/compress/zstd"
 )
 
 // Default chunk sizes tuned for NARs: big enough to keep per-chunk overhead
@@ -45,6 +47,14 @@ func Hash(data []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// Compress encodes one chunk as a single zstd frame. The output is sized to the
+// input up front: EncodeAll does that itself only below 1 MiB, and a
+// max-sized chunk would otherwise grow its way there append by append, about
+// 2.4 MB of garbage per call on every upload.
+func Compress(enc *zstd.Encoder, raw []byte) []byte {
+	return enc.EncodeAll(raw, make([]byte, 0, len(raw)))
+}
+
 // Split reads r to EOF, calling fn for each chunk in order. fn owns Data (it is
 // a fresh copy). Boundaries are deterministic: same input + params → same chunks.
 func Split(r io.Reader, p Params, fn func(Chunk) error) error {
@@ -69,17 +79,23 @@ func SplitRaw(r io.Reader, p Params, fn func(hash string, data []byte) error) er
 	return split(r, p, fn)
 }
 
+var gearTable sync.RWMutex
+
 func split(r io.Reader, p Params, fn func(hash string, data []byte) error) error {
+	gearTable.Lock()
 	ch, err := fastcdc.NewChunker(r, fastcdc.Options{
 		MinSize:     p.MinSize,
 		AverageSize: p.AvgSize,
 		MaxSize:     p.MaxSize,
 	})
+	gearTable.Unlock()
 	if err != nil {
 		return err
 	}
 	for {
+		gearTable.RLock()
 		c, err := ch.Next()
+		gearTable.RUnlock()
 		if errors.Is(err, io.EOF) {
 			return nil
 		}

@@ -17,6 +17,99 @@ import (
 
 // ---- caches CRUD ----
 
+func TestCacheKeyNamesAreScopedByHostAndAccount(t *testing.T) {
+	db := openTest(t)
+	a, err := db.CreateCache("acme", "web", true, 40)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := db.CreateCache("other", "web", true, 40)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.KeyName() != "xilo.test/acme/web-1" || b.KeyName() != "xilo.test/other/web-1" {
+		t.Fatalf("key names = %q, %q", a.KeyName(), b.KeyName())
+	}
+	got, err := db.GetCache(context.Background(), "acme", "web")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.KeyName() != a.KeyName() {
+		t.Fatalf("stored key name %q, created %q", got.KeyName(), a.KeyName())
+	}
+}
+
+func TestRotateKeyAdvancesTheKeyGeneration(t *testing.T) {
+	db := openTest(t)
+	c, err := db.CreateCache("acme", "web", true, 40)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"xilo.test/acme/web-2", "xilo.test/acme/web-3"} {
+		if c, err = db.RotateKey(context.Background(), c.ID); err != nil {
+			t.Fatal(err)
+		}
+		if c.KeyName() != want {
+			t.Fatalf("after rotate: key name %q, want %q", c.KeyName(), want)
+		}
+	}
+}
+
+func TestRotateKeyMovesALegacyKeyNameToTheScopedScheme(t *testing.T) {
+	db := openTest(t)
+	c, err := db.CreateCache("acme", "web", true, 40)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, b64, _ := strings.Cut(c.PubKey, ":")
+	if err := db.write(func(tx *sql.Tx) error {
+		_, err := tx.Exec(`UPDATE caches SET pubkey=? WHERE id=?`, "web:"+b64, c.ID)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	legacy, err := db.GetCacheByID(context.Background(), c.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if legacy.KeyName() != "web" {
+		t.Fatalf("legacy key name %q, want web", legacy.KeyName())
+	}
+	rotated, err := db.RotateKey(context.Background(), c.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rotated.KeyName() != "xilo.test/acme/web-1" {
+		t.Fatalf("rotated legacy key name %q", rotated.KeyName())
+	}
+}
+
+func TestKeyGenerationRequiresAKeyHost(t *testing.T) {
+	db, err := Open(filepath.Join(t.TempDir(), "x.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	if _, err := db.CreateCache("acme", "web", true, 40); !errors.Is(err, errKeyHostUnset) {
+		t.Fatalf("CreateCache without key host: err = %v, want errKeyHostUnset", err)
+	}
+	if _, err := db.RotateKey(context.Background(), 1); !errors.Is(err, errKeyHostUnset) {
+		t.Fatalf("RotateKey without key host: err = %v, want errKeyHostUnset", err)
+	}
+	for _, bad := range []string{"", "host:8080", "a/b", "a b"} {
+		if err := db.SetKeyHost(bad); err == nil {
+			t.Errorf("SetKeyHost(%q) accepted", bad)
+		}
+	}
+}
+
+func TestRotateKeyOfMissingCache(t *testing.T) {
+	db := openTest(t)
+	if _, err := db.RotateKey(context.Background(), 4242); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("RotateKey(missing) = %v, want ErrNotFound", err)
+	}
+}
+
 func TestCacheCRUD(t *testing.T) {
 	db := openTest(t)
 
@@ -30,14 +123,14 @@ func TestCacheCRUD(t *testing.T) {
 	}
 	db.CreateCache("default", "pub", true, 40)
 
-	got, err := db.GetCache("default", "priv")
+	got, err := db.GetCache(context.Background(), "default", "priv")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if got.ID != c.ID || got.Public || got.Priority != 30 || got.PubKey != c.PubKey {
 		t.Fatalf("GetCache = %+v", got)
 	}
-	if _, err := db.GetCache("default", "nope"); !errors.Is(err, ErrNotFound) {
+	if _, err := db.GetCache(context.Background(), "default", "nope"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("GetCache(missing) = %v, want ErrNotFound", err)
 	}
 
@@ -49,12 +142,12 @@ func TestCacheCRUD(t *testing.T) {
 	if err := db.UpdateCache(c.ID, true, 50, 3600, 1<<20); err != nil {
 		t.Fatal(err)
 	}
-	got, _ = db.GetCache("default", "priv")
+	got, _ = db.GetCache(context.Background(), "default", "priv")
 	if !got.Public || got.Priority != 50 || got.Retention != 3600 || got.MaxBytes != 1<<20 {
 		t.Fatalf("after UpdateCache: %+v", got)
 	}
 
-	rotated, err := db.RotateKey(c.ID, "priv")
+	rotated, err := db.RotateKey(context.Background(), c.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -67,10 +160,10 @@ func TestCacheCRUD(t *testing.T) {
 	if err := db.DeleteCache(c.ID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.GetCache("default", "priv"); !errors.Is(err, ErrNotFound) {
+	if _, err := db.GetCache(context.Background(), "default", "priv"); !errors.Is(err, ErrNotFound) {
 		t.Fatal("cache still present after delete")
 	}
-	if _, err := db.GetPath(c.ID, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"); !errors.Is(err, ErrNotFound) {
+	if _, err := db.GetPath(context.Background(), c.ID, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"); !errors.Is(err, ErrNotFound) {
 		t.Fatal("path row survived cache delete (cascade broken)")
 	}
 }
@@ -98,10 +191,10 @@ func TestTokenCRUD(t *testing.T) {
 	if len(tok.Perms) != 1 || tok.Perms[0] != "pull" {
 		t.Fatalf("defaults not applied: %+v", tok)
 	}
-	if !db.Authorize(secret, "default", "a", "pull", 100) {
+	if !db.Authorize(secret, "default", "a", PermPull, 100) {
 		t.Fatal("token should pull its cache")
 	}
-	if db.Authorize(secret, "default", "b", "pull", 100) {
+	if db.Authorize(secret, "default", "b", PermPull, 100) {
 		t.Fatal("token must not pull another cache")
 	}
 
@@ -113,14 +206,14 @@ func TestTokenCRUD(t *testing.T) {
 		t.Fatalf("GetToken(missing) = %v, want ErrNotFound", err)
 	}
 
-	db.CreateToken(0, "t2", []string{"default/a"}, []string{"push"}, 500)
+	db.CreateToken(0, "t2", []string{"default/a"}, []string{PermPush}, 500)
 	list, err := db.ListTokens()
 	if err != nil || len(list) != 2 || list[0].Name != "t1" || list[1].Name != "t2" {
 		t.Fatalf("ListTokens = %v err=%v", list, err)
 	}
 
 	// UpdateToken keeps the single-cache rule
-	if err := db.UpdateToken(tok.ID, "renamed", []string{"default/b"}, []string{"push"}, 777); err != nil {
+	if err := db.UpdateToken(tok.ID, "renamed", []string{"default/b"}, []string{PermPush}, 777); err != nil {
 		t.Fatal(err)
 	}
 	got, _ = db.GetToken(tok.ID)
@@ -205,9 +298,11 @@ func TestMetricsAddRangePrune(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// same-ts add replaces, not duplicates
-	if err := db.AddMetricMinute(MetricMinute{TS: base, Req: 9}); err != nil {
-		t.Fatal(err)
+	// a minute saved in parts is one row: peak rates, latest byte count
+	for _, part := range []MetricMinute{{TS: base, Req: 9, Lat: 0.1, Stored: 50}, {TS: base, Req: 1, Lat: 0.2, Bps: 200, Stored: 7}} {
+		if err := db.AddMetricMinute(part); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	all, err := db.MetricRange(0, 1<<62)
@@ -215,10 +310,10 @@ func TestMetricsAddRangePrune(t *testing.T) {
 		t.Fatal(err)
 	}
 	if len(all) != 3 {
-		t.Fatalf("got %d rows, want 3 (old pruned, same-ts replaced)", len(all))
+		t.Fatalf("got %d rows, want 3 (old pruned, same-ts merged)", len(all))
 	}
-	if all[0].Req != 9 {
-		t.Fatalf("replace not applied: %+v", all[0])
+	if want := (MetricMinute{TS: base, Req: 9, Lat: 0.5, Bps: 200, Stored: 7}); all[0] != want {
+		t.Fatalf("merged minute = %+v, want %+v", all[0], want)
 	}
 
 	// half-open range [from, to)
@@ -267,8 +362,8 @@ func TestGlobalStats(t *testing.T) {
 		t.Fatalf("empty stats: %+v err=%v", g, err)
 	}
 	c, _ := db.CreateCache("default", "c", true, 40)
-	db.PutChunk("default", "g1", 100, 60, "k1", 1)
-	db.PutChunk("default", "g2", 100, 40, "k2", 1)
+	db.PutChunk(DefaultStorage, "g1", 100, 60, "k1", 1)
+	db.PutChunk(DefaultStorage, "g2", 100, 40, "k2", 1)
 	db.PutPath(c.ID, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
 		&Path{StorePath: "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-n", NarHash: "sha256:h", NarSize: 200, Chunks: []string{"g1"}})
 	g, err = db.GlobalStats()
@@ -306,17 +401,17 @@ func TestAdminNotFound(t *testing.T) {
 func TestGetPathNotFound(t *testing.T) {
 	db := openTest(t)
 	c, _ := db.CreateCache("default", "c", true, 40)
-	if _, err := db.GetPath(c.ID, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"); !errors.Is(err, ErrNotFound) {
+	if _, err := db.GetPath(context.Background(), c.ID, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("GetPath(missing) = %v, want ErrNotFound", err)
 	}
 }
 
 func TestChunkKeysOrderAndMissing(t *testing.T) {
 	db := openTest(t)
-	db.PutChunk("default", "h1", 10, 5, "k1", 1)
-	db.PutChunk("default", "h2", 20, 15, "k2", 1)
+	db.PutChunk(DefaultStorage, "h1", 10, 5, "k1", 1)
+	db.PutChunk(DefaultStorage, "h2", 20, 15, "k2", 1)
 
-	refs, err := db.ChunkKeys("default", []string{"h2", "h1"}) // request order != insert order
+	refs, err := db.ChunkKeys(context.Background(), "default", []string{"h2", "h1"}) // request order != insert order
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -324,11 +419,11 @@ func TestChunkKeysOrderAndMissing(t *testing.T) {
 		refs[1].Hash != "h1" || refs[1].Key != "k1" {
 		t.Fatalf("ChunkKeys order/fields: %+v", refs)
 	}
-	if _, err := db.ChunkKeys("default", []string{"h1", "gone"}); !errors.Is(err, ErrNotFound) {
+	if _, err := db.ChunkKeys(context.Background(), "default", []string{"h1", "gone"}); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("ChunkKeys(missing) = %v, want ErrNotFound", err)
 	}
 	// empty input
-	refs, err = db.ChunkKeys("default", nil)
+	refs, err = db.ChunkKeys(context.Background(), "default", nil)
 	if err != nil || len(refs) != 0 {
 		t.Fatalf("ChunkKeys(nil) = %v err=%v", refs, err)
 	}
@@ -342,18 +437,18 @@ func TestBatchingOverBatchVars(t *testing.T) {
 	hashes := make([]string, n)
 	for i := range hashes {
 		hashes[i] = fmt.Sprintf("h%04d", i)
-		if err := db.PutChunk("default", hashes[i], 1, 1, "k", 1); err != nil {
+		if err := db.PutChunk(DefaultStorage, hashes[i], 1, 1, "k", 1); err != nil {
 			t.Fatal(err)
 		}
 	}
-	miss, err := db.MissingChunks("default", append(hashes, "extra1", "extra2"))
+	miss, err := db.MissingChunks(context.Background(), "default", append(hashes, "extra1", "extra2"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(miss) != 2 {
 		t.Fatalf("missing = %d, want 2", len(miss))
 	}
-	if err := db.TouchChunks("default", hashes, 12345); err != nil {
+	if err := db.TouchChunks(DefaultStorage, hashes, 12345); err != nil {
 		t.Fatal(err)
 	}
 	var minCreated int64
@@ -361,7 +456,7 @@ func TestBatchingOverBatchVars(t *testing.T) {
 	if minCreated != 12345 {
 		t.Fatalf("TouchChunks batch missed rows: min created=%d", minCreated)
 	}
-	refs, err := db.ChunkKeys("default", hashes)
+	refs, err := db.ChunkKeys(context.Background(), "default", hashes)
 	if err != nil || len(refs) != n {
 		t.Fatalf("ChunkKeys over batch: %d err=%v", len(refs), err)
 	}
@@ -375,7 +470,7 @@ func TestBatchingOverBatchVars(t *testing.T) {
 
 func TestTouchChunksEmpty(t *testing.T) {
 	db := openTest(t)
-	if err := db.TouchChunks("default", nil, 1); err != nil {
+	if err := db.TouchChunks(DefaultStorage, nil, 1); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -452,7 +547,7 @@ func TestSearchPathsSortAndPaging(t *testing.T) {
 
 func TestDeleteChunkRowIfBoundary(t *testing.T) {
 	db := openTest(t)
-	db.PutChunk("default", "b", 10, 5, "k", 5000)
+	db.PutChunk(DefaultStorage, "b", 10, 5, "k", 5000)
 	// created == cutoff is protected (strict <)
 	ok, err := db.deleteChunkRowIf("default", "b", 5000)
 	if err != nil || ok {
@@ -479,8 +574,8 @@ func TestEvictPathsOlderThan(t *testing.T) {
 
 	// per-cache: only cache a's old row goes; boundary accessed==cutoff survives
 	n, err := db.EvictCachePathsOlderThan(a.ID, 100)
-	if err != nil || n != 1 {
-		t.Fatalf("per-cache evicted %d err=%v, want 1", n, err)
+	if err != nil || n.Total() != 1 || n[a.ID] != 1 {
+		t.Fatalf("per-cache evicted %v err=%v, want 1 from cache a", n, err)
 	}
 	if m, _ := db.MissingPaths(b.ID, []string{"cccccccccccccccccccccccccccccccc"}); len(m) != 0 {
 		t.Fatal("other cache's path evicted")
@@ -488,8 +583,8 @@ func TestEvictPathsOlderThan(t *testing.T) {
 
 	// global: remaining old row in b goes, a's accessed=100 survives cutoff=100
 	n, err = db.EvictPathsOlderThan(100)
-	if err != nil || n != 1 {
-		t.Fatalf("global evicted %d err=%v, want 1", n, err)
+	if err != nil || n.Total() != 1 || n[b.ID] != 1 {
+		t.Fatalf("global evicted %v err=%v, want 1 from cache b", n, err)
 	}
 	if m, _ := db.MissingPaths(a.ID, []string{"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}); len(m) != 0 {
 		t.Fatal("accessed==cutoff row should survive (strict <)")
@@ -499,18 +594,18 @@ func TestEvictPathsOlderThan(t *testing.T) {
 func TestEnforceCapNoops(t *testing.T) {
 	db := openTest(t)
 	c, _ := db.CreateCache("default", "c", true, 40)
-	db.PutChunk("default", "x", 100, 100, "k", 1)
+	db.PutChunk(DefaultStorage, "x", 100, 100, "k", 1)
 	putPathAt(t, db, c.ID, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", []string{"x"}, 10)
 
 	// cap 0 = unlimited
-	if n, err := db.EnforceCacheCap(c.ID, 0); err != nil || n != 0 {
+	if n, err := db.EnforceCacheCap(c.ID, 0); err != nil || n.Total() != 0 {
 		t.Fatalf("cap 0: n=%d err=%v", n, err)
 	}
-	if n, err := db.EnforceGlobalCap(0); err != nil || n != 0 {
+	if n, err := db.EnforceGlobalCap(0); err != nil || n.Total() != 0 {
 		t.Fatalf("global cap 0: n=%d err=%v", n, err)
 	}
 	// already under cap → nothing evicted
-	if n, err := db.EnforceCacheCap(c.ID, 100); err != nil || n != 0 {
+	if n, err := db.EnforceCacheCap(c.ID, 100); err != nil || n.Total() != 0 {
 		t.Fatalf("under cap: n=%d err=%v", n, err)
 	}
 }
@@ -522,11 +617,12 @@ func (failDelete) Put(context.Context, string, io.Reader) error       { return e
 func (failDelete) Get(context.Context, string) (io.ReadCloser, error) { return nil, errors.New("no") }
 func (failDelete) Has(context.Context, string) (bool, error)          { return false, nil }
 func (failDelete) Delete(context.Context, string) error               { return errors.New("delete fail") }
+func (failDelete) LatencyBound() bool                                 { return false }
 
 func TestGCStorageDeleteError(t *testing.T) {
 	db := openTest(t)
-	db.PutChunk("default", "orphan", 10, 5, "k", 100)
-	deleted, _, err := db.GC(context.Background(), failDelete{}, "default", 5000)
+	db.PutChunk(DefaultStorage, "orphan", 10, 5, "k", 100)
+	deleted, _, err := db.GC(context.Background(), failDelete{}, DefaultStorage, 5000)
 	if err == nil || !strings.Contains(err.Error(), "delete fail") {
 		t.Fatalf("GC should surface storage delete error, got %v", err)
 	}
@@ -551,6 +647,8 @@ func (m *memStore) Put(_ context.Context, key string, _ io.Reader) error {
 	return nil
 }
 func (m *memStore) Get(context.Context, string) (io.ReadCloser, error) { return nil, ErrNotFound }
+func (m *memStore) LatencyBound() bool                                 { return false }
+
 func (m *memStore) Has(_ context.Context, key string) (bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -591,20 +689,20 @@ func TestGCBatchSweep(t *testing.T) {
 	var wantFreed int64
 	for i := range orphans {
 		h := fmt.Sprintf("orph%04d", i)
-		if err := db.PutChunk("default", h, 10, int64(i%7+1), storage.ChunkKey(h), 100); err != nil {
+		if err := db.PutChunk(DefaultStorage, h, 10, int64(i%7+1), storage.ChunkKey(h), 100); err != nil {
 			t.Fatal(err)
 		}
 		m.Put(ctx, storage.ChunkKey(h), nil)
 		wantFreed += int64(i%7 + 1)
 	}
-	db.PutChunk("default", "live", 10, 5, storage.ChunkKey("live"), 100)
-	db.PutChunk("default", "fresh", 10, 5, storage.ChunkKey("fresh"), 9_000)
+	db.PutChunk(DefaultStorage, "live", 10, 5, storage.ChunkKey("live"), 100)
+	db.PutChunk(DefaultStorage, "fresh", 10, 5, storage.ChunkKey("fresh"), 9_000)
 	m.Put(ctx, storage.ChunkKey("live"), nil)
 	m.Put(ctx, storage.ChunkKey("fresh"), nil)
 	c, _ := db.CreateCache("default", "c", true, 40)
 	putPath(t, db, c.ID, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", []string{"live"})
 
-	deleted, freed, err := db.GC(ctx, m, "default", 5_000)
+	deleted, freed, err := db.GC(ctx, m, DefaultStorage, 5_000)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -631,10 +729,10 @@ func TestGCBatchSweep(t *testing.T) {
 // which). This is the batched form of the GC-vs-push race check.
 func TestDeleteChunkRowsIfSparesRestamped(t *testing.T) {
 	db := openTest(t)
-	db.PutChunk("default", "a", 10, 1, "ka", 100)
-	db.PutChunk("default", "b", 10, 1, "kb", 100)
-	db.PutChunk("default", "c", 10, 1, "kc", 100)
-	if err := db.TouchChunks("default", []string{"b"}, 9_000); err != nil {
+	db.PutChunk(DefaultStorage, "a", 10, 1, "ka", 100)
+	db.PutChunk(DefaultStorage, "b", 10, 1, "kb", 100)
+	db.PutChunk(DefaultStorage, "c", 10, 1, "kc", 100)
+	if err := db.TouchChunks(DefaultStorage, []string{"b"}, 9_000); err != nil {
 		t.Fatal(err)
 	}
 	gone, err := db.deleteChunkRowsIf("default", []string{"a", "b", "c"}, 5_000)
@@ -644,7 +742,7 @@ func TestDeleteChunkRowsIfSparesRestamped(t *testing.T) {
 	if len(gone) != 2 || gone[0] != "a" || gone[1] != "c" {
 		t.Fatalf("gone=%v, want [a c]", gone)
 	}
-	if !db.HasChunk("default", "b") || db.HasChunk("default", "a") || db.HasChunk("default", "c") {
+	if !db.HasChunk(DefaultStorage, "b") || db.HasChunk(DefaultStorage, "a") || db.HasChunk(DefaultStorage, "c") {
 		t.Fatal("wrong rows survived")
 	}
 }
@@ -656,23 +754,23 @@ func TestGCRestampedInBatchSurvives(t *testing.T) {
 	setGCBatch(t, 2)
 	ctx := context.Background()
 	for _, h := range []string{"a", "b", "c", "d"} {
-		db.PutChunk("default", h, 10, 1, "k"+h, 100)
+		db.PutChunk(DefaultStorage, h, 10, 1, "k"+h, 100)
 	}
 	m := &memStore{objs: map[string]bool{"ka": true, "kb": true, "kc": true, "kd": true}}
 	m.onBulk = func(call int, _ []string) error {
 		if call == 1 { // push races in while batch [a b] deletes blobs
-			return db.TouchChunks("default", []string{"c"}, 1<<62)
+			return db.TouchChunks(DefaultStorage, []string{"c"}, 1<<62)
 		}
 		return nil
 	}
-	deleted, freed, err := db.GC(ctx, m, "default", 5_000)
+	deleted, freed, err := db.GC(ctx, m, DefaultStorage, 5_000)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if deleted != 3 || freed != 3 {
 		t.Fatalf("deleted=%d freed=%d, want 3/3 (c spared)", deleted, freed)
 	}
-	if !db.HasChunk("default", "c") || db.HasChunk("default", "a") || db.HasChunk("default", "b") || db.HasChunk("default", "d") {
+	if !db.HasChunk(DefaultStorage, "c") || db.HasChunk(DefaultStorage, "a") || db.HasChunk(DefaultStorage, "b") || db.HasChunk(DefaultStorage, "d") {
 		t.Fatal("re-stamped chunk swept or batch-mate spared")
 	}
 	if !m.objs["kc"] {
@@ -686,7 +784,7 @@ func TestGCMidBatchStorageError(t *testing.T) {
 	db := openTest(t)
 	setGCBatch(t, 2)
 	for _, h := range []string{"a", "b", "c", "d"} {
-		db.PutChunk("default", h, 10, 1, "k"+h, 100)
+		db.PutChunk(DefaultStorage, h, 10, 1, "k"+h, 100)
 	}
 	m := &memStore{objs: map[string]bool{"ka": true, "kb": true, "kc": true, "kd": true}}
 	m.onBulk = func(call int, _ []string) error {
@@ -695,7 +793,7 @@ func TestGCMidBatchStorageError(t *testing.T) {
 		}
 		return nil
 	}
-	deleted, freed, err := db.GC(context.Background(), m, "default", 5_000)
+	deleted, freed, err := db.GC(context.Background(), m, DefaultStorage, 5_000)
 	if err == nil || !strings.Contains(err.Error(), "bulk fail") {
 		t.Fatalf("GC should surface bulk delete error, got %v", err)
 	}
@@ -742,14 +840,16 @@ func TestUseAfterClose(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := db.SetKeyHost("xilo.test"); err != nil {
+		t.Fatal(err)
+	}
 	c, _ := db.CreateCache("default", "c", true, 40)
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
 
-	// writes: closed-channel send recovers into an error
-	if err := db.PutChunk("default", "h", 1, 1, "k", 1); err == nil || err.Error() != "store: closed" {
-		t.Fatalf("write after close = %v, want store: closed", err)
+	if err := db.PutChunk(DefaultStorage, "h", 1, 1, "k", 1); !errors.Is(err, ErrClosed) {
+		t.Fatalf("write after close = %v, want %v", err, ErrClosed)
 	}
 	if _, err := db.CreateCache("default", "x", true, 40); err == nil {
 		t.Fatal("CreateCache after close should error")
@@ -760,12 +860,12 @@ func TestUseAfterClose(t *testing.T) {
 	if _, err := db.EvictPathsOlderThan(1); err == nil {
 		t.Fatal("evict after close should error")
 	}
-	if _, err := db.RotateKey(c.ID, "c"); err == nil {
+	if _, err := db.RotateKey(context.Background(), c.ID); err == nil {
 		t.Fatal("RotateKey after close should error")
 	}
 
 	// reads: closed pool returns errors, not panics
-	if _, err := db.GetCache("default", "c"); err == nil {
+	if _, err := db.GetCache(context.Background(), "default", "c"); err == nil {
 		t.Fatal("GetCache after close should error")
 	}
 	if _, err := db.ListCaches(); err == nil {
@@ -792,16 +892,16 @@ func TestUseAfterClose(t *testing.T) {
 	if _, _, err := db.SearchPaths(c.ID, "", 10, 0, "", ""); err == nil {
 		t.Fatal("SearchPaths after close should error")
 	}
-	if _, err := db.GetPath(c.ID, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"); err == nil {
+	if _, err := db.GetPath(context.Background(), c.ID, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"); err == nil {
 		t.Fatal("GetPath after close should error")
 	}
-	if _, err := db.MissingChunks("default", []string{"h"}); err == nil {
+	if _, err := db.MissingChunks(context.Background(), "default", []string{"h"}); err == nil {
 		t.Fatal("MissingChunks after close should error")
 	}
 	if _, err := db.MissingPaths(c.ID, []string{"h"}); err == nil {
 		t.Fatal("MissingPaths after close should error")
 	}
-	if _, err := db.ChunkKeys("default", []string{"h"}); err == nil {
+	if _, err := db.ChunkKeys(context.Background(), "default", []string{"h"}); err == nil {
 		t.Fatal("ChunkKeys after close should error")
 	}
 	if _, err := db.AllChunks("default"); err == nil {
@@ -810,16 +910,16 @@ func TestUseAfterClose(t *testing.T) {
 	if _, err := db.LiveChunkSet("default"); err == nil {
 		t.Fatal("LiveChunkSet after close should error")
 	}
-	if _, err := db.chunkSizes(); err == nil {
+	if _, err := db.chunkSizes(`SELECT hash, csize FROM chunks`); err == nil {
 		t.Fatal("chunkSizes after close should error")
 	}
-	if _, _, err := db.GC(context.Background(), failDelete{}, "default", 1); err == nil {
+	if _, _, err := db.GC(context.Background(), failDelete{}, DefaultStorage, 1); err == nil {
 		t.Fatal("GC after close should error")
 	}
 	if _, err := db.EnforceGlobalCap(1); err == nil {
 		t.Fatal("EnforceGlobalCap after close should error")
 	}
-	if db.HasChunk("default", "h") {
+	if db.HasChunk(DefaultStorage, "h") {
 		t.Fatal("HasChunk after close should be false")
 	}
 	if _, ok := db.SessionUser("s"); ok {
@@ -828,5 +928,5 @@ func TestUseAfterClose(t *testing.T) {
 	if db.UsersExist() {
 		t.Fatal("UsersExist after close should be false")
 	}
-	db.TouchPath(c.ID, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 1, 1) // must not panic
+	db.TouchPaths(c.ID, []string{"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}, 1, 1) // must not panic
 }

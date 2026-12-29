@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/base64"
@@ -13,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/klauspost/compress/zstd"
 
@@ -23,7 +25,7 @@ import (
 	"github.com/stubbedev/xilo/internal/store"
 )
 
-func newTestServer(t *testing.T, openBootstrap bool) (*Server, *store.DB, *httptest.Server) {
+func newTestServer(t testing.TB, openBootstrap bool) (*Server, *store.DB, *httptest.Server) {
 	t.Helper()
 	dir := t.TempDir()
 	cfg, err := config.Load("")
@@ -39,16 +41,19 @@ func newTestServer(t *testing.T, openBootstrap bool) (*Server, *store.DB, *httpt
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := db.SetKeyHost("xilo.test"); err != nil {
+		t.Fatal(err)
+	}
 	st, err := storage.New(cfg.Storage)
 	if err != nil {
 		t.Fatal(err)
 	}
-	s, err := New(cfg, db, map[string]storage.Storage{"default": st})
+	s, err := New(cfg, db, map[string]storage.Storage{store.DefaultStorage: st})
 	if err != nil {
 		t.Fatal(err)
 	}
 	ts := httptest.NewServer(s.Handler())
-	t.Cleanup(func() { ts.Close(); db.Close() })
+	t.Cleanup(func() { ts.Close(); s.Close(); db.Close() })
 	return s, db, ts
 }
 
@@ -59,17 +64,28 @@ func fakeNar(data []byte) (chunkHash, narHash string, narSize uint64) {
 	return hex.EncodeToString(sum[:]), "sha256:" + narinfo.Base32Encode(sum[:]), uint64(len(data))
 }
 
-func put(t *testing.T, ts *httptest.Server, path string, body []byte, token string) *http.Response {
+func put(t testing.TB, ts *httptest.Server, path string, body []byte, token string) *http.Response {
 	t.Helper()
 	req, _ := http.NewRequest(http.MethodPut, ts.URL+path, bytes.NewReader(body))
 	if token != "" {
-		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set(api.HeaderAuthorization, api.BearerPrefix+token)
 	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
 	return resp
+}
+
+func fakeStorePath(storeHash string) string { return narinfo.StoreDir + "/" + storeHash + "-pkg" }
+
+// fakeRef is what a client holding the path pushFake registers would offer.
+func fakeRef(storeHash string, data []byte) api.PathRef {
+	_, narHash, narSize := fakeNar(data)
+	return api.PathRef{
+		Hash:        storeHash,
+		Fingerprint: narinfo.FingerprintDigest(fakeStorePath(storeHash), narHash, narSize, nil),
+	}
 }
 
 func pushFake(t *testing.T, ts *httptest.Server, cache, storeHash string, data []byte, token string) {
@@ -80,7 +96,7 @@ func pushFake(t *testing.T, ts *httptest.Server, cache, storeHash string, data [
 		t.Fatalf("put chunk: %d %s", r.StatusCode, b)
 	}
 	pr := api.PathReq{
-		StorePath: "/nix/store/" + storeHash + "-pkg", NarHash: narHash, NarSize: narSize,
+		StorePath: fakeStorePath(storeHash), NarHash: narHash, NarSize: narSize,
 		Chunks: []string{chunkHash},
 	}
 	body, _ := json.Marshal(pr)
@@ -105,7 +121,7 @@ func TestPushPullSignedFlow(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("narinfo status %d", resp.StatusCode)
 	}
-	if cc := resp.Header.Get("Cache-Control"); !strings.Contains(cc, "immutable") {
+	if cc := resp.Header.Get(api.HeaderCacheControl); !strings.Contains(cc, "immutable") {
 		t.Errorf("missing immutable cache-control: %q", cc)
 	}
 	body, _ := io.ReadAll(resp.Body)
@@ -128,7 +144,7 @@ func getNar(t *testing.T, ts *httptest.Server, path, accept string) []byte {
 	t.Helper()
 	req, _ := http.NewRequest(http.MethodGet, ts.URL+path, nil)
 	if accept != "" {
-		req.Header.Set("Accept-Encoding", accept)
+		req.Header.Set(api.HeaderAcceptEncoding, accept)
 	}
 	// Disable the transport's automatic gzip so we control decoding.
 	tr := &http.Transport{DisableCompression: true}
@@ -138,7 +154,7 @@ func getNar(t *testing.T, ts *httptest.Server, path, accept string) []byte {
 	}
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(resp.Body)
-	switch resp.Header.Get("Content-Encoding") {
+	switch resp.Header.Get(api.HeaderContentEncoding) {
 	case "zstd":
 		d, _ := zstd.NewReader(nil)
 		out, err := d.DecodeAll(raw, nil)
@@ -149,7 +165,7 @@ func getNar(t *testing.T, ts *httptest.Server, path, accept string) []byte {
 	case "":
 		return raw
 	default:
-		t.Fatalf("unexpected content-encoding %q", resp.Header.Get("Content-Encoding"))
+		t.Fatalf("unexpected content-encoding %q", resp.Header.Get(api.HeaderContentEncoding))
 		return nil
 	}
 }
@@ -205,11 +221,16 @@ func TestStatsAccuracy(t *testing.T) {
 
 func verifyNarinfoSig(t *testing.T, db *store.DB, cache, narinfoText string) {
 	t.Helper()
-	c, err := db.GetCache("default", cache)
+	c, err := db.GetCache(context.Background(), "default", cache)
 	if err != nil {
 		t.Fatal(err)
 	}
-	pub := ed25519.PublicKey(c.PrivKey.Public().(ed25519.PublicKey))
+	keyName, pubB64, _ := strings.Cut(c.PubKey, ":")
+	pubRaw, err := base64.StdEncoding.DecodeString(pubB64)
+	if err != nil {
+		t.Fatalf("published key %q: %v", c.PubKey, err)
+	}
+	pub := ed25519.PublicKey(pubRaw)
 	var storePath, narHash, sig string
 	var refs []string
 	var narSize uint64
@@ -239,7 +260,10 @@ func verifyNarinfoSig(t *testing.T, db *store.DB, cache, narinfoText string) {
 			sig = v
 		}
 	}
-	_, b64, _ := strings.Cut(sig, ":")
+	sigName, b64, _ := strings.Cut(sig, ":")
+	if sigName != keyName {
+		t.Fatalf("narinfo signed as %q, but clients trust the key as %q", sigName, keyName)
+	}
 	raw, err := base64.StdEncoding.DecodeString(b64)
 	if err != nil {
 		t.Fatal(err)
@@ -273,7 +297,7 @@ func TestVerifyReassemblyRejectsForgedHash(t *testing.T) {
 		NarSize: uint64(len(data)), Chunks: []string{chunkHash},
 	}
 	body, _ := json.Marshal(pr)
-	r := put(t, ts, "/c/default/c/api/path", body, "")
+	r := put(t, ts, api.Link(api.RoutePath, "default", "c"), body, "")
 	if r.StatusCode != http.StatusBadRequest {
 		t.Fatalf("forged narHash should 400, got %d", r.StatusCode)
 	}
@@ -283,8 +307,8 @@ func TestAuthGating(t *testing.T) {
 	s, db, ts := newTestServer(t, false) // bootstrap closed
 	db.CreateCache("default", "pub", true, 40)
 	db.CreateCache("default", "priv", false, 40)
-	pushTok, _, _ := db.CreateToken(0, "ci", []string{"default/pub"}, []string{"push"}, 0)
-	pullTok, _, _ := db.CreateToken(0, "rd", []string{"default/priv"}, []string{"pull"}, 0)
+	pushTok, _, _ := db.CreateToken(0, "ci", []string{"default/pub"}, []string{store.PermPush}, 0)
+	pullTok, _, _ := db.CreateToken(0, "rd", []string{"default/priv"}, []string{store.PermPull}, 0)
 	_ = s
 
 	data := []byte("some data")
@@ -299,19 +323,19 @@ func TestAuthGating(t *testing.T) {
 		t.Fatalf("push-token push want 200, got %d", r.StatusCode)
 	}
 	// private pull without token → 401
-	resp, _ := http.Get(ts.URL + "/c/default/priv/nix-cache-info")
+	resp, _ := http.Get(ts.URL + api.Link(api.RouteCacheInfo, "default", "priv"))
 	if resp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("anon private pull want 401, got %d", resp.StatusCode)
 	}
 	// private pull with pull token → 200
-	req, _ := http.NewRequest(http.MethodGet, ts.URL+"/c/default/priv/nix-cache-info", nil)
-	req.Header.Set("Authorization", "Bearer "+pullTok)
+	req, _ := http.NewRequest(http.MethodGet, ts.URL+api.Link(api.RouteCacheInfo, "default", "priv"), nil)
+	req.Header.Set(api.HeaderAuthorization, api.BearerPrefix+pullTok)
 	resp, _ = http.DefaultClient.Do(req)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("pull-token private pull want 200, got %d", resp.StatusCode)
 	}
 	// public pull open
-	resp, _ = http.Get(ts.URL + "/c/default/pub/nix-cache-info")
+	resp, _ = http.Get(ts.URL + api.Link(api.RouteCacheInfo, "default", "pub"))
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("public pull want 200, got %d", resp.StatusCode)
 	}
@@ -324,12 +348,12 @@ func TestRoutingAndHealth(t *testing.T) {
 		path string
 		code int
 	}{
-		{"/healthz", 200},
-		{"/metrics", 401}, // requires an admin bearer token
+		{api.RouteHealth, 200},
+		{api.RouteMetrics, 401}, // requires an admin bearer token
 
-		{"/c/default/c/nix-cache-info", 200},
-		{"/c/default/nope/nix-cache-info", 404},
-		{"/c/default/c/deadbeef.narinfo", 404}, // valid cache, missing path
+		{api.Link(api.RouteCacheInfo, "default", "c"), 200},
+		{api.Link(api.RouteCacheInfo, "default", "nope"), 404},
+		{api.Link(api.RouteNarinfo, "default", "c", "deadbeef.narinfo"), 404}, // valid cache, missing path
 		{"/c/notasuffix", 404},
 	}
 	for _, tc := range cases {
@@ -355,7 +379,7 @@ func TestExtractToken(t *testing.T) {
 	for _, c := range cases {
 		r, _ := http.NewRequest(http.MethodGet, "/", nil)
 		if c.hdr != "" {
-			r.Header.Set("Authorization", c.hdr)
+			r.Header.Set(api.HeaderAuthorization, c.hdr)
 		}
 		if got := extractToken(r); got != c.want {
 			t.Errorf("extractToken(%q)=%q want %q", c.hdr, got, c.want)
@@ -379,5 +403,40 @@ func TestNegotiateEncoding(t *testing.T) {
 		if got := negotiateEncoding(c.in); got != c.want {
 			t.Errorf("negotiateEncoding(%q)=%q want %q", c.in, got, c.want)
 		}
+	}
+}
+
+func TestIdleConnectionsOutlastProxyReuse(t *testing.T) {
+	s, _, _ := newTestServer(t, false)
+	if got := s.httpServer().IdleTimeout; got <= cloudflareProxyIdle {
+		t.Fatalf("idle timeout %s closes connections a proxy may still reuse (up to %s)", got, cloudflareProxyIdle)
+	}
+}
+
+func TestOpenConnectionsGauge(t *testing.T) {
+	s, _, _ := newTestServer(t, false)
+	ts := httptest.NewUnstartedServer(nil)
+	ts.Config = s.httpServer()
+	ts.Start()
+	t.Cleanup(ts.Close)
+	client := ts.Client()
+
+	resp, err := client.Get(ts.URL + api.RouteHealth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if got := s.metrics.openConns.Load(); got != 1 {
+		t.Fatalf("open connections with one idle keep-alive = %d, want 1", got)
+	}
+
+	client.CloseIdleConnections()
+	deadline := time.Now().Add(5 * time.Second)
+	for s.metrics.openConns.Load() != 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("open connections after the client hung up = %d, want 0", s.metrics.openConns.Load())
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }

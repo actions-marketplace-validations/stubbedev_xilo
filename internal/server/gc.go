@@ -2,69 +2,85 @@ package server
 
 import (
 	"context"
+	"fmt"
+	"log"
 	"time"
+
+	"github.com/stubbedev/xilo/internal/gc"
 )
 
-// runGC evicts paths past their retention window (per-cache override, else the
-// global default) then sweeps unreferenced chunks older than the grace window.
-func (s *Server) runGC(ctx context.Context) (deleted int, freed int64, err error) {
-	now := time.Now()
+// runGC sweeps once. Sweeps take turns: each walks every path and chunk, and two
+// at once would evict twice for the same missing space.
+func (s *Server) runGC(ctx context.Context, olderThan time.Duration) (gc.Result, error) {
+	select {
+	case s.sweeping <- struct{}{}:
+	case <-ctx.Done():
+		return gc.Result{}, fmt.Errorf("wait for the running sweep: %w", ctx.Err())
+	}
+	defer func() { <-s.sweeping }()
+	s.touches.flush() // what is being downloaded is not the oldest path
+	return gc.Run(ctx, s.db, s.sts, gc.Sweep{
+		Policy:        s.gcPolicy,
+		ConfiguredCap: s.cfg.Limits.TotalBytes(),
+		OlderThan:     olderThan,
+	}, time.Now())
+}
 
-	globalRetention := parseDur(s.cfg.GC.Retention)
-	caches, err := s.db.ListCaches()
+// sweepDelay gathers the deletions of a busy minute into one sweep.
+const sweepDelay = 30 * time.Second
+
+// sweepSoon asks the background sweeper for a sweep, for bytes that were just
+// let go of. One already asked for covers this too.
+func (s *Server) sweepSoon() {
+	select {
+	case s.sweepAsked <- struct{}{}:
+	default:
+	}
+}
+
+// startGC launches the background sweeper: at startup and every gc.interval when
+// that is set, and after a deletion either way.
+func (s *Server) startGC(ctx context.Context) {
+	var tick <-chan time.Time
+	interval := s.gcPolicy.Interval
+	if interval > 0 {
+		log.Printf("gc: background sweep every %s (retention=%q grace=%q)", interval, s.cfg.GC.Retention, s.cfg.GC.Grace)
+	}
+	s.background.Go(func() {
+		if interval > 0 {
+			t := time.NewTicker(interval)
+			defer t.Stop()
+			tick = t.C
+			// A ticker alone means a box redeployed or rebooted more often than
+			// gc.interval never sweeps at all.
+			s.sweepAndLog(ctx)
+		}
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-tick:
+			case <-s.sweepAsked:
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(s.sweepDelay):
+				}
+			}
+			s.sweepAndLog(ctx)
+		}
+	})
+}
+
+func (s *Server) sweepAndLog(ctx context.Context) {
+	res, err := s.runGC(ctx, 0)
 	if err != nil {
-		return 0, 0, err
+		if ctx.Err() == nil {
+			log.Printf("gc: %v", err)
+		}
+		return
 	}
-	// Plan retention ceilings, resolved once per account per sweep.
-	ceiling := map[int64]time.Duration{}
-	for _, c := range caches {
-		if _, ok := ceiling[c.AccountID]; ok {
-			continue
-		}
-		var lim time.Duration
-		if acc, err := s.db.GetAccountByID(c.AccountID); err == nil {
-			if plan, err := s.db.AccountPlan(acc); err == nil && plan != nil && plan.MaxRetention > 0 {
-				lim = time.Duration(plan.MaxRetention) * time.Second
-			}
-		}
-		ceiling[c.AccountID] = lim
+	if res.Deleted > 0 || res.Evicted > 0 {
+		log.Printf("gc: evicted %d paths, swept %d chunks, freed %d bytes", res.Evicted, res.Deleted, res.Freed)
 	}
-	for _, c := range caches {
-		ret := globalRetention
-		if c.Retention > 0 {
-			ret = time.Duration(c.Retention) * time.Second
-		}
-		// A plan ceiling caps whatever the cache asked for (including
-		// "no retention at all" — the ceiling then IS the retention).
-		if lim := ceiling[c.AccountID]; lim > 0 && (ret == 0 || ret > lim) {
-			ret = lim
-		}
-		if ret > 0 {
-			cutoff := now.Add(-ret).Unix()
-			if _, err := s.db.EvictCachePathsOlderThan(c.ID, cutoff); err != nil {
-				return 0, 0, err
-			}
-		}
-		// Per-cache storage cap: evict least-recently-pulled paths over the cap.
-		if _, err := s.db.EnforceCacheCap(c.ID, c.MaxBytes); err != nil {
-			return 0, 0, err
-		}
-	}
-
-	// Global storage cap: evict LRU across all caches until under.
-	if _, err := s.db.EnforceGlobalCap(s.instanceCap()); err != nil {
-		return 0, 0, err
-	}
-
-	grace := parseDurSafe(s.cfg.GC.Grace, time.Hour)
-	graceCutoff := now.Add(-grace).Unix()
-	for name, st := range s.sts {
-		d, f, err := s.db.GC(ctx, st, name, graceCutoff)
-		deleted += d
-		freed += f
-		if err != nil {
-			return deleted, freed, err
-		}
-	}
-	return deleted, freed, nil
 }

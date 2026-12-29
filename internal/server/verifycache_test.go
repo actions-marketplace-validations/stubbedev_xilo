@@ -8,12 +8,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"path/filepath"
 	"sync/atomic"
 	"testing"
 
 	"github.com/stubbedev/xilo/internal/api"
-	"github.com/stubbedev/xilo/internal/config"
 	"github.com/stubbedev/xilo/internal/storage"
 	"github.com/stubbedev/xilo/internal/store"
 )
@@ -39,31 +37,11 @@ func (c *countingStorage) Has(ctx context.Context, key string) (bool, error) {
 // reads, and small chunks so a modest NAR spans several of them.
 func newCountingServer(t *testing.T) (*Server, *store.DB, *httptest.Server, *countingStorage) {
 	t.Helper()
-	dir := t.TempDir()
-	cfg, err := config.Load("")
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfg.DataDir = dir
-	cfg.BaseURL = "http://example"
-	cfg.Storage.Local.Root = filepath.Join(dir, "storage")
-	cfg.Security.AllowOpenBootstrap = true
-
-	db, err := store.Open(cfg.DBPath())
-	if err != nil {
-		t.Fatal(err)
-	}
-	base, err := storage.New(cfg.Storage)
-	if err != nil {
-		t.Fatal(err)
-	}
-	st := &countingStorage{Storage: base}
-	s, err := New(cfg, db, map[string]storage.Storage{"default": st})
-	if err != nil {
-		t.Fatal(err)
-	}
-	ts := httptest.NewServer(s.Handler())
-	t.Cleanup(func() { ts.Close(); db.Close() })
+	var st *countingStorage
+	s, db, ts := newTestServerWith(t, nil, func(base storage.Storage) storage.Storage {
+		st = &countingStorage{Storage: base}
+		return st
+	})
 	return s, db, ts, st
 }
 
@@ -168,27 +146,32 @@ func TestVerifyCacheStillCatchesLostBlobs(t *testing.T) {
 	}
 
 	// Blobs vanish, DB rows stay (bit rot, a botched restore, an S3 lifecycle
-	// rule). The chunk list is in the verify cache from the push above.
+	// rule). The chunk list is in the verify cache from the push above, so this
+	// is the existence check that has to catch it.
 	if err := os.RemoveAll(s.cfg.Storage.Local.Root); err != nil {
 		t.Fatal(err)
 	}
-	if code := putPathReq(t, ts, "one", h32b, chunks, narHash, narSize); code != 400 {
-		t.Fatalf("put-path over lost blobs → %d, want 400", code)
+	if code := putPathReq(t, ts, "one", h32b, chunks, narHash, narSize); code != 409 {
+		t.Fatalf("put-path over lost blobs → %d, want 409", code)
+	}
+	if db.HasChunk(store.DefaultStorage, chunks[0]) {
+		t.Fatal("the row of a chunk whose bytes are gone survived the rejection")
 	}
 }
 
 func TestVerifyKeyDistinguishesInputs(t *testing.T) {
 	chunks := []string{"aa", "bb"}
-	base := verifyKey("default", "sha256:x", chunks)
-	if base != verifyKey("default", "sha256:x", chunks) {
+	base := verifyKey("default", "sha256:x", 7, chunks)
+	if base != verifyKey("default", "sha256:x", 7, chunks) {
 		t.Fatal("verifyKey is not stable")
 	}
 	for name, k := range map[string]string{
-		"storage":     verifyKey("other", "sha256:x", chunks),
-		"narHash":     verifyKey("default", "sha256:y", chunks),
-		"chunk order": verifyKey("default", "sha256:x", []string{"bb", "aa"}),
-		"chunk set":   verifyKey("default", "sha256:x", []string{"aa", "bb", "cc"}),
-		"empty":       verifyKey("default", "sha256:x", nil),
+		"storage":     verifyKey("other", "sha256:x", 7, chunks),
+		"narHash":     verifyKey("default", "sha256:y", 7, chunks),
+		"narSize":     verifyKey("default", "sha256:x", 8, chunks),
+		"chunk order": verifyKey("default", "sha256:x", 7, []string{"bb", "aa"}),
+		"chunk set":   verifyKey("default", "sha256:x", 7, []string{"aa", "bb", "cc"}),
+		"empty":       verifyKey("default", "sha256:x", 7, nil),
 	} {
 		if k == base {
 			t.Fatalf("verifyKey collides on %s", name)

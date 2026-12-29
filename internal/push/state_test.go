@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/stubbedev/xilo/internal/chunk"
+	"github.com/stubbedev/xilo/internal/narinfo"
 )
 
 const testStoreHash = "abcdfghijklmnpqrsvwxyz0123456789"
@@ -18,7 +19,7 @@ func hex64(b byte) string { return strings.Repeat(string("0123456789abcdef"[b%16
 func isolateState(t *testing.T) string {
 	t.Helper()
 	dir := filepath.Join(t.TempDir(), "state")
-	t.Setenv("XILO_CACHE_DIR", dir)
+	t.Setenv(EnvCacheDir, dir)
 	return dir
 }
 
@@ -64,11 +65,11 @@ func TestManifestParamsNamespaced(t *testing.T) {
 	isolateState(t)
 	a := chunk.Params{MinSize: 64, AvgSize: 256, MaxSize: 1024}
 	b := chunk.Params{MinSize: 128, AvgSize: 512, MaxSize: 2048}
-	saveManifest(a, testStoreHash, "sha256:x", []string{hex64(3)})
-	if got := loadManifest(b, testStoreHash, "sha256:x"); got != nil {
+	saveManifest(a, testStoreHash, narHashX, []string{hex64(3)})
+	if got := loadManifest(b, testStoreHash, narHashX); got != nil {
 		t.Fatalf("manifest leaked across chunking params: %v", got)
 	}
-	if got := loadManifest(a, testStoreHash, "sha256:x"); len(got) != 1 {
+	if got := loadManifest(a, testStoreHash, narHashX); len(got) != 1 {
 		t.Fatalf("own params lost the manifest: %v", got)
 	}
 }
@@ -79,8 +80,8 @@ func TestManifestRejectsBadInput(t *testing.T) {
 
 	// A store hash that isn't one must never become a path component.
 	for _, bad := range []string{"", "../escape", "short", strings.Repeat("e", 32), "/abs"} {
-		saveManifest(p, bad, "sha256:x", []string{hex64(1)})
-		if got := loadManifest(p, bad, "sha256:x"); got != nil {
+		saveManifest(p, bad, narHashX, []string{hex64(1)})
+		if got := loadManifest(p, bad, narHashX); got != nil {
 			t.Fatalf("bad store hash %q accepted: %v", bad, got)
 		}
 	}
@@ -93,13 +94,13 @@ func TestManifestRejectsBadInput(t *testing.T) {
 		}
 	}
 
-	saveManifest(p, testStoreHash, "sha256:x", nil) // empty list is not a manifest
-	if got := loadManifest(p, testStoreHash, "sha256:x"); got != nil {
+	saveManifest(p, testStoreHash, narHashX, nil) // empty list is not a manifest
+	if got := loadManifest(p, testStoreHash, narHashX); got != nil {
 		t.Fatalf("empty manifest stored: %v", got)
 	}
 	// A NAR hash with a newline would forge extra lines.
 	saveManifest(p, testStoreHash, "sha256:x\n"+hex64(9), []string{hex64(1)})
-	if got := loadManifest(p, testStoreHash, "sha256:x"); got != nil {
+	if got := loadManifest(p, testStoreHash, narHashX); got != nil {
 		t.Fatalf("newline in the NAR hash accepted: %v", got)
 	}
 }
@@ -121,20 +122,20 @@ func TestManifestRejectsCorruptFile(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(dir, testStoreHash), []byte(body), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		if got := loadManifest(p, testStoreHash, "sha256:x"); got != nil {
+		if got := loadManifest(p, testStoreHash, narHashX); got != nil {
 			t.Fatalf("%s accepted: %v", name, got)
 		}
 	}
 }
 
 func TestManifestNoStateDir(t *testing.T) {
-	t.Setenv("XILO_CACHE_DIR", "")
+	t.Setenv(EnvCacheDir, "")
 	t.Setenv("HOME", "")
 	t.Setenv("XDG_CACHE_HOME", "")
 	p := chunk.Default()
 	// No usable cache dir: every call is a silent no-op, never a panic.
-	saveManifest(p, testStoreHash, "sha256:x", []string{hex64(1)})
-	if got := loadManifest(p, testStoreHash, "sha256:x"); got != nil {
+	saveManifest(p, testStoreHash, narHashX, []string{hex64(1)})
+	if got := loadManifest(p, testStoreHash, narHashX); got != nil {
 		t.Fatalf("got %v with no state dir", got)
 	}
 	pruneState(p)
@@ -183,7 +184,7 @@ func TestPruneState(t *testing.T) {
 
 func TestFilterCacheRoundTrip(t *testing.T) {
 	isolateState(t)
-	key := filterKey("http://example", "acme/web")
+	key := StateKey("http://example", "acme/web")
 	if body, etag, _ := cachedFilter(key); body != nil || etag != "" {
 		t.Fatal("cold filter cache returned data")
 	}
@@ -198,7 +199,7 @@ func TestFilterCacheRoundTrip(t *testing.T) {
 
 	// touchFilter refreshes the copy after a 304.
 	old := time.Now().Add(-time.Hour)
-	path := filepath.Join(stateDir(), "filters", key)
+	path := filepath.Join(StateDir(), "filters", key)
 	if err := os.Chtimes(path, old, old); err != nil {
 		t.Fatal(err)
 	}
@@ -212,17 +213,17 @@ func TestFilterCacheRoundTrip(t *testing.T) {
 }
 
 func TestFilterKeyDistinguishesServerAndCache(t *testing.T) {
-	a := filterKey("http://one", "acme/web")
-	if a != filterKey("http://one", "acme/web") {
-		t.Fatal("filterKey is not stable")
+	a := StateKey("http://one", "acme/web")
+	if a != StateKey("http://one", "acme/web") {
+		t.Fatal("StateKey is not stable")
 	}
-	for _, other := range []string{filterKey("http://two", "acme/web"), filterKey("http://one", "acme/other")} {
+	for _, other := range []string{StateKey("http://two", "acme/web"), StateKey("http://one", "acme/other")} {
 		if a == other {
-			t.Fatal("filterKey collides across servers or caches")
+			t.Fatal("StateKey collides across servers or caches")
 		}
 	}
 	if strings.ContainsAny(a, "/\\.") {
-		t.Fatalf("filterKey %q is not a safe filename", a)
+		t.Fatalf("StateKey %q is not a safe filename", a)
 	}
 }
 
@@ -238,8 +239,11 @@ func TestParseFilterRejectsJunk(t *testing.T) {
 func TestWriteFileAtomicOverwrites(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "f")
-	writeFileAtomic(path, []byte("one"))
-	writeFileAtomic(path, []byte("two"))
+	for _, body := range []string{"one", "two"} {
+		if err := WriteFileAtomic(path, []byte(body), stateFileMode); err != nil {
+			t.Fatal(err)
+		}
+	}
 	got, err := os.ReadFile(path)
 	if err != nil || string(got) != "two" {
 		t.Fatalf("got %q, %v", got, err)
@@ -252,16 +256,18 @@ func TestWriteFileAtomicOverwrites(t *testing.T) {
 	if len(entries) != 1 {
 		t.Fatalf("%d entries left, want 1: %v", len(entries), entries)
 	}
-	// An unwritable directory is a silent no-op, not a panic.
-	writeFileAtomic(filepath.Join(dir, "missing-subdir", "f"), []byte("x"))
+	missing := filepath.Join(dir, "missing-subdir", "f")
+	if err := WriteFileAtomic(missing, []byte("x"), stateFileMode); err == nil || !strings.Contains(err.Error(), missing) {
+		t.Fatalf("writing into a missing directory: err = %v, want one naming %s", err, missing)
+	}
 }
 
 func TestValidHash(t *testing.T) {
-	if !validHash(testStoreHash) {
+	if !narinfo.ValidStoreHash(testStoreHash) {
 		t.Fatal("valid nix base32 store hash rejected")
 	}
 	for _, bad := range []string{"", "short", strings.Repeat("a", 33), "eeee" + testStoreHash[4:], "ABCD" + testStoreHash[4:], "../" + testStoreHash[3:]} {
-		if validHash(bad) {
+		if narinfo.ValidStoreHash(bad) {
 			t.Fatalf("accepted %q", bad)
 		}
 	}
@@ -282,7 +288,7 @@ func TestLoadFilterOfflineUsesStaleCopy(t *testing.T) {
 	f := newFakeServer(t, filterCfg())
 	c := newTestClient(f, "", 0)
 	body, etag := filterOver(t, []string{hex64(1)})
-	saveFilterAged(t, filterKey(c.base, c.cache), etag, body, filterFresh+time.Minute)
+	saveFilterAged(t, StateKey(c.base, c.cache), etag, body, filterFresh+time.Minute)
 	f.srv.Close() // server gone
 
 	c.loadFilter(context.Background())

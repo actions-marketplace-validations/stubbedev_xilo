@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"path/filepath"
 	"testing"
@@ -100,28 +101,77 @@ func TestNamespacesToAccountsMigration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open (migrate): %v", err)
 	}
+	if err := db.SetKeyHost("xilo.test"); err != nil {
+		t.Fatal(err)
+	}
 	defer db.Close()
 
 	teams, err := db.GetAccount("teams")
-	if err != nil || teams.Kind != "org" {
+	if err != nil || teams.Kind != KindOrg {
 		t.Fatalf("teams account: %+v %v", teams, err)
 	}
-	if role := db.MemberRole(teams.ID, 2); role != "admin" {
+	if role := db.MemberRole(teams.ID, 2); role != RoleAdmin {
 		t.Fatalf("owner should become admin, got %q", role)
 	}
-	if c, err := db.GetCache("teams", "web"); err != nil || c.AccountID != teams.ID {
+	if c, err := db.GetCache(context.Background(), "teams", "web"); err != nil || c.AccountID != teams.ID {
 		t.Fatalf("cache rehomed: %+v %v", c, err)
 	}
 	// A workspace for each user, each their own owner — and an organization
 	// like any other, since that distinction is gone.
 	for _, name := range []string{"admin", "alice"} {
 		a, err := db.GetAccount(name)
-		if err != nil || a.Kind != "org" {
+		if err != nil || a.Kind != KindOrg {
 			t.Fatalf("workspace %s: %+v %v", name, a, err)
 		}
 	}
 	toks, err := db.ListAccountTokens(teams.ID)
 	if err != nil || len(toks) != 1 {
 		t.Fatalf("account tokens: %v %v", toks, err)
+	}
+}
+
+func TestMigrateCatppuccinBecomesDefaultPalette(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "palette.db")
+	db, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetKeyHost("xilo.test"); err != nil {
+		t.Fatal(err)
+	}
+	cat, err := db.CreateUser("cat", "", "x", RoleUser)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nord, err := db.CreateUser("nordic", "", "x", RoleUser)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetUserTheme(cat.ID, "catppuccin"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetUserTheme(nord.ID, "nord"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	db, err = Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetKeyHost("xilo.test"); err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for id, want := range map[int64]string{cat.ID: "", nord.ID: "nord"} {
+		got, err := db.GetUser(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Theme != want {
+			t.Errorf("user %d theme = %q, want %q", id, got.Theme, want)
+		}
 	}
 }

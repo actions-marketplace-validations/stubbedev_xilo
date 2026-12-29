@@ -5,14 +5,20 @@
 package config
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
+	"log"
 	"maps"
 	"math"
+	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
+	"time"
 
 	"gopkg.in/yaml.v3"
 
@@ -45,8 +51,11 @@ type Config struct {
 	Listen string `yaml:"listen" json:"listen"`
 	// Public base URL clients reach this cache at, e.g.
 	// "https://cache.example.com". Used to render setup snippets in the admin
-	// UI. Defaults to http://localhost<listen> when empty.
+	// UI, and its host prefixes the name of every signing key a cache is given
+	// ("cache.example.com/<account>/<cache>-1"). Defaults to
+	// http://localhost<listen> when empty.
 	BaseURL string `yaml:"base_url" json:"base_url"`
+	keyHost string
 	// Directory for the metadata database (and local storage, unless
 	// storage.local.root is set). Created if missing.
 	DataDir string `yaml:"data_dir" json:"data_dir"`
@@ -87,6 +96,8 @@ type Config struct {
 	Compression Compression `yaml:"compression" json:"compression"`
 	// Background garbage collection.
 	GC GC `yaml:"gc" json:"gc"`
+	// Background consistency check of chunk rows against stored bytes.
+	Fsck Fsck `yaml:"fsck" json:"fsck"`
 	// Recommended parallel uploads advertised to push clients. 0 = auto
 	// (number of CPUs). Clients use this unless overridden with --jobs.
 	Parallelism int `yaml:"parallelism" json:"parallelism"`
@@ -101,6 +112,13 @@ type Config struct {
 	// proxy; set 2+ for chained proxies (each must append, not overwrite, XFF);
 	// -1 disables proxy trust entirely and keys on the raw socket peer.
 	TrustedProxyHops int `yaml:"trusted_proxy_hops" json:"trusted_proxy_hops"`
+	// Networks (CIDR, or a single address) a reverse proxy may connect from.
+	// Only a peer in one of them has its X-Forwarded-For or X-Real-IP believed.
+	// Empty = any loopback, private or link-local address, which on a shared
+	// network lets every neighbour name its own IP; list the proxy's address
+	// there instead.
+	TrustedProxies []string `yaml:"trusted_proxies" json:"trusted_proxies"`
+	proxyPrefixes  []netip.Prefix
 	// Security hardening.
 	Security Security `yaml:"security" json:"security"`
 	// Server-wide storage limits.
@@ -243,6 +261,130 @@ type GC struct {
 	// Delete activity entries older than this on each sweep. Empty defaults
 	// to one year ("8760h"); "0" keeps entries forever.
 	AuditRetention string `yaml:"audit_retention" json:"audit_retention"`
+	// Free-space floor for local storage backends, as a share of the
+	// filesystem ("10%") or a size ("50GB"). When a sweep finds less free
+	// space than this, it evicts least-recently-pulled paths stored on that
+	// backend until enough is reclaimable, then sweeps their chunks.
+	// Empty/"0" disables it.
+	MinFree string `yaml:"min_free" json:"min_free"`
+}
+
+// Fsck configures the background pass that verifies chunk rows against the
+// bytes behind them. Off by default: the check costs one stat (local) or one
+// HEAD (S3) per stored chunk, and reading every byte with Content enabled costs
+// the whole store.
+type Fsck struct {
+	// How often to run the pass. Empty/"0" (default) never runs it.
+	Interval string `yaml:"interval" json:"interval"`
+	// Re-hash every blob, not only confirm it exists. Catches corruption an
+	// existence check cannot see; reads every byte of every backend.
+	Content bool `yaml:"content" json:"content"`
+	// Drop the rows of confirmed-bad chunks and the paths referencing them, so
+	// a re-push restores them. Only a confirmed absence or corruption counts:
+	// an unreachable backend aborts the pass instead.
+	Repair bool `yaml:"repair" json:"repair"`
+}
+
+// FsckPolicy is the fsck block parsed, validated once when the config loads.
+type FsckPolicy struct {
+	Interval time.Duration
+	Content  bool
+	Repair   bool
+}
+
+// Policy parses the fsck block. Empty or "0" disables the interval.
+func (f Fsck) Policy() (FsckPolicy, error) {
+	interval, err := parseDuration(f.Interval)
+	if err != nil {
+		return FsckPolicy{}, fmt.Errorf("fsck.interval: %w", err)
+	}
+	return FsckPolicy{Interval: interval, Content: f.Content, Repair: f.Repair}, nil
+}
+
+// GCPolicy is the gc block parsed: every duration and the free-space floor,
+// validated once when the config loads.
+type GCPolicy struct {
+	Interval       time.Duration
+	Retention      time.Duration
+	Grace          time.Duration
+	AuditRetention time.Duration
+	MinFree        FreeFloor
+}
+
+// Policy parses the gc block. Empty or "0" disables a duration.
+func (g GC) Policy() (GCPolicy, error) {
+	var p GCPolicy
+	for _, d := range []struct {
+		key string
+		raw string
+		out *time.Duration
+	}{
+		{"gc.interval", g.Interval, &p.Interval},
+		{"gc.retention", g.Retention, &p.Retention},
+		{"gc.grace", g.Grace, &p.Grace},
+		{"gc.audit_retention", g.AuditRetention, &p.AuditRetention},
+	} {
+		v, err := parseDuration(d.raw)
+		if err != nil {
+			return GCPolicy{}, fmt.Errorf("%s: %w", d.key, err)
+		}
+		*d.out = v
+	}
+	floor, err := ParseFreeFloor(g.MinFree)
+	if err != nil {
+		return GCPolicy{}, fmt.Errorf("gc.min_free: %w", err)
+	}
+	p.MinFree = floor
+	return p, nil
+}
+
+func parseDuration(s string) (time.Duration, error) {
+	if s == "" || s == "0" {
+		return 0, nil
+	}
+	d, err := time.ParseDuration(s)
+	if err != nil {
+		return 0, fmt.Errorf("bad duration %q: %w", s, err)
+	}
+	if d < 0 {
+		return 0, fmt.Errorf("bad duration %q: negative", s)
+	}
+	return d, nil
+}
+
+// FreeFloor is the free space a filesystem must keep: a share of its size or
+// an absolute byte count. The zero value is no floor.
+type FreeFloor struct {
+	percent float64
+	bytes   int64
+}
+
+// ParseFreeFloor parses "10%" or a size such as "50GB". Empty or "0" is no floor.
+func ParseFreeFloor(s string) (FreeFloor, error) {
+	s = strings.TrimSpace(s)
+	if num, ok := strings.CutSuffix(s, "%"); ok {
+		f, err := strconv.ParseFloat(strings.TrimSpace(num), 64)
+		if err != nil || math.IsNaN(f) || f <= 0 || f >= 100 {
+			return FreeFloor{}, fmt.Errorf("bad share %q: want a percentage above 0 and below 100", s)
+		}
+		return FreeFloor{percent: f}, nil
+	}
+	n, err := ParseBytes(s)
+	if err != nil {
+		return FreeFloor{}, err
+	}
+	return FreeFloor{bytes: n}, nil
+}
+
+// Set reports whether there is a floor at all.
+func (f FreeFloor) Set() bool { return f.percent > 0 || f.bytes > 0 }
+
+// Bytes is the floor on a filesystem of the given total size.
+func (f FreeFloor) Bytes(total uint64) uint64 {
+	if f.percent > 0 {
+		return uint64(float64(total) * f.percent / 100)
+	}
+	return uint64(f.bytes)
 }
 
 // Admin configures the management dashboard.
@@ -300,20 +442,67 @@ func (c *Config) StorageMap() map[string]Storage {
 // DBPath is the sqlite file path derived from DataDir.
 func (c *Config) DBPath() string { return filepath.Join(c.DataDir, "xilo.db") }
 
+// unknownSettings names the keys no field reads. A misspelt database.salt would
+// otherwise store every signing key unencrypted without a word.
+func unknownSettings(data []byte) []string {
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+	if typeErr, ok := errors.AsType[*yaml.TypeError](dec.Decode(&Config{})); ok {
+		return typeErr.Errors
+	}
+	return nil
+}
+
+// Values of the settings that take one of a few words.
+const (
+	BackendLocal = "local"
+	BackendS3    = "s3"
+
+	LoggingFull  = "full"
+	LoggingQuiet = "quiet"
+
+	DurabilityNormal = "normal"
+	DurabilityFull   = "full"
+)
+
+// Environment variables that override the file.
+const (
+	EnvListen        = "XILO_LISTEN"
+	EnvBaseURL       = "XILO_BASE_URL"
+	EnvDataDir       = "XILO_DATA_DIR"
+	EnvAdminPassword = "XILO_ADMIN_PASSWORD"
+	EnvSalt          = "XILO_SALT"
+	EnvDatabaseURL   = "XILO_DATABASE_URL"
+	EnvSMTPPassword  = "XILO_SMTP_PASSWORD"
+	EnvS3Endpoint    = "XILO_S3_ENDPOINT"
+	EnvS3Bucket      = "XILO_S3_BUCKET"
+	EnvS3Region      = "XILO_S3_REGION"
+	EnvS3Insecure    = "XILO_S3_INSECURE"
+	EnvS3AccessKey   = "XILO_S3_ACCESS_KEY"
+	EnvS3SecretKey   = "XILO_S3_SECRET_KEY"
+
+	// The credentials of a backend under storages: envStoragePrefix, its name,
+	// then the suffix.
+	envStoragePrefix     = "XILO_STORAGE_"
+	envStorageAccessKeys = "_S3_ACCESS_KEY"
+	envStorageSecretKeys = "_S3_SECRET_KEY"
+)
+
 // Load reads a YAML config file, applies defaults, then env overrides for
-// secrets. A missing file is not an error — defaults + env still yield a usable
-// config.
+// secrets. An empty path means there is no file: defaults and env still yield a
+// usable config.
 func Load(path string) (*Config, error) {
 	c := &Config{}
 	if path != "" {
 		data, err := os.ReadFile(path)
-		if err != nil && !os.IsNotExist(err) {
-			return nil, err
+		if err != nil {
+			return nil, fmt.Errorf("reading config: %w", err)
 		}
-		if err == nil {
-			if err := yaml.Unmarshal(data, c); err != nil {
-				return nil, fmt.Errorf("parsing %s: %w", path, err)
-			}
+		if err := yaml.Unmarshal(data, c); err != nil {
+			return nil, fmt.Errorf("parsing %s: %w", path, err)
+		}
+		if unknown := unknownSettings(data); len(unknown) > 0 {
+			log.Printf("%s: ignored settings xilo does not have: %s", path, strings.Join(unknown, "; "))
 		}
 	}
 	c.applyEnv()      // env first, so derived defaults build on overridden values
@@ -335,7 +524,7 @@ func (c *Config) applyDefaults() {
 		c.BaseURL = "http://localhost" + c.Listen
 	}
 	if c.Storage.Backend == "" {
-		c.Storage.Backend = "local"
+		c.Storage.Backend = BackendLocal
 	}
 	if c.Storage.Local.Root == "" {
 		c.Storage.Local.Root = filepath.Join(c.DataDir, "storage")
@@ -375,83 +564,137 @@ func (c *Config) applyDefaults() {
 	// data_dir would silently share one directory.
 	for name, s := range c.Storages {
 		if s.Backend == "" {
-			s.Backend = "local"
+			s.Backend = BackendLocal
 		}
-		if s.Backend == "local" && s.Local.Root == "" {
+		if s.Backend == BackendLocal && s.Local.Root == "" {
 			s.Local.Root = filepath.Join(c.DataDir, "storage-"+name)
 		}
 		c.Storages[name] = s
 	}
 	if c.Logging == "" {
-		c.Logging = "full"
+		c.Logging = LoggingFull
 	}
 	if c.Durability == "" {
-		c.Durability = "normal"
+		c.Durability = DurabilityNormal
 	}
 }
 
 func (c *Config) applyEnv() {
-	if v := os.Getenv("XILO_ADMIN_PASSWORD"); v != "" {
+	if v := os.Getenv(EnvAdminPassword); v != "" {
 		c.Admin.Password = v
 	}
-	if v := os.Getenv("XILO_S3_ACCESS_KEY"); v != "" {
+	if v := os.Getenv(EnvS3AccessKey); v != "" {
 		c.Storage.S3.AccessKey = v
 	}
-	if v := os.Getenv("XILO_S3_SECRET_KEY"); v != "" {
+	if v := os.Getenv(EnvS3SecretKey); v != "" {
 		c.Storage.S3.SecretKey = v
 	}
-	if v := os.Getenv("XILO_S3_ENDPOINT"); v != "" {
+	for name, st := range c.Storages {
+		prefix := envStoragePrefix + strings.ToUpper(strings.ReplaceAll(name, "-", "_"))
+		if v := os.Getenv(prefix + envStorageAccessKeys); v != "" {
+			st.S3.AccessKey = v
+		}
+		if v := os.Getenv(prefix + envStorageSecretKeys); v != "" {
+			st.S3.SecretKey = v
+		}
+		c.Storages[name] = st
+	}
+	if v := os.Getenv(EnvS3Endpoint); v != "" {
 		c.Storage.S3.Endpoint = v
 	}
-	if v := os.Getenv("XILO_S3_BUCKET"); v != "" {
+	if v := os.Getenv(EnvS3Bucket); v != "" {
 		c.Storage.S3.Bucket = v
 		// A bucket from the environment means "use S3" — unless the config
 		// file explicitly chose a backend.
 		if c.Storage.Backend == "" {
-			c.Storage.Backend = "s3"
+			c.Storage.Backend = BackendS3
 		}
 	}
-	if v := os.Getenv("XILO_S3_REGION"); v != "" {
+	if v := os.Getenv(EnvS3Region); v != "" {
 		c.Storage.S3.Region = v
 	}
-	if v := os.Getenv("XILO_S3_INSECURE"); v == "true" || v == "1" {
+	if v := os.Getenv(EnvS3Insecure); v == "true" || v == "1" {
 		c.Storage.S3.Insecure = true
 	}
-	if v := os.Getenv("XILO_LISTEN"); v != "" {
+	if v := os.Getenv(EnvListen); v != "" {
 		c.Listen = v
 	}
-	if v := os.Getenv("XILO_BASE_URL"); v != "" {
+	if v := os.Getenv(EnvBaseURL); v != "" {
 		c.BaseURL = v
 	}
-	if v := os.Getenv("XILO_DATA_DIR"); v != "" {
+	if v := os.Getenv(EnvDataDir); v != "" {
 		c.DataDir = v
 	}
-	if v := os.Getenv("XILO_DATABASE_URL"); v != "" {
+	if v := os.Getenv(EnvDatabaseURL); v != "" {
 		c.Database.URL = v
 	}
-	if v := os.Getenv("XILO_SALT"); v != "" {
+	if v := os.Getenv(EnvSalt); v != "" {
 		c.Database.Salt = v
 	}
-	if v := os.Getenv("XILO_SMTP_PASSWORD"); v != "" {
+	if v := os.Getenv(EnvSMTPPassword); v != "" {
 		c.SMTP.Password = v
 	}
 }
 
+func (c *Config) KeyHost() string { return c.keyHost }
+
+var localNetworks = []netip.Prefix{
+	netip.MustParsePrefix("127.0.0.0/8"),
+	netip.MustParsePrefix("10.0.0.0/8"),
+	netip.MustParsePrefix("172.16.0.0/12"),
+	netip.MustParsePrefix("192.168.0.0/16"),
+	netip.MustParsePrefix("169.254.0.0/16"),
+	netip.MustParsePrefix("::1/128"),
+	netip.MustParsePrefix("fc00::/7"),
+	netip.MustParsePrefix("fe80::/10"),
+}
+
+// ProxyNetworks are the networks whose forwarding headers are believed.
+func (c *Config) ProxyNetworks() []netip.Prefix {
+	if len(c.proxyPrefixes) == 0 {
+		return localNetworks
+	}
+	return c.proxyPrefixes
+}
+
+func parseNetwork(s string) (netip.Prefix, error) {
+	if addr, err := netip.ParseAddr(s); err == nil {
+		return addr.Prefix(addr.BitLen())
+	}
+	p, err := netip.ParsePrefix(s)
+	return p.Masked(), err
+}
+
 func (c *Config) validate() error {
+	u, err := url.Parse(c.BaseURL)
+	if err != nil {
+		return fmt.Errorf("base_url %q invalid: %w", c.BaseURL, err)
+	}
+	if (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+		return fmt.Errorf("base_url %q invalid (want http(s)://host[:port][/path])", c.BaseURL)
+	}
+	c.keyHost = u.Hostname()
+	for _, s := range c.TrustedProxies {
+		p, err := parseNetwork(s)
+		if err != nil {
+			return fmt.Errorf("trusted_proxies: %q is not an address or CIDR network: %w", s, err)
+		}
+		c.proxyPrefixes = append(c.proxyPrefixes, p)
+	}
 	switch c.Storage.Backend {
-	case "local", "s3":
+	case BackendLocal, BackendS3:
 	default:
 		return fmt.Errorf("storage.backend %q invalid (want local|s3)", c.Storage.Backend)
 	}
 	if c.Database.URL != "" && !c.Database.Postgres() {
-		return fmt.Errorf("database.url %q invalid (want postgres://… or empty for SQLite)", c.Database.URL)
+		return errors.New("database.url invalid (want postgres://… or empty for SQLite)")
 	}
 	for name, s := range c.Storages {
 		if name == "" || strings.ContainsAny(name, "/ ") {
 			return fmt.Errorf("storages: invalid backend name %q", name)
 		}
 		switch s.Backend {
-		case "local", "s3":
+		case BackendLocal, BackendS3:
 		default:
 			return fmt.Errorf("storages.%s.backend %q invalid (want local|s3)", name, s.Backend)
 		}
@@ -460,14 +703,20 @@ func (c *Config) validate() error {
 		return fmt.Errorf("default_storage %q is not a configured storage", c.DefaultStorage)
 	}
 	switch c.Logging {
-	case "full", "quiet":
+	case LoggingFull, LoggingQuiet:
 	default:
 		return fmt.Errorf("logging %q invalid (want full|quiet)", c.Logging)
 	}
 	switch c.Durability {
-	case "normal", "full":
+	case DurabilityNormal, DurabilityFull:
 	default:
 		return fmt.Errorf("durability %q invalid (want normal|full)", c.Durability)
+	}
+	if _, err := c.GC.Policy(); err != nil {
+		return err
+	}
+	if _, err := c.Fsck.Policy(); err != nil {
+		return err
 	}
 	return nil
 }

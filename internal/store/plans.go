@@ -3,6 +3,7 @@ package store
 import (
 	"database/sql"
 	"errors"
+	"strconv"
 	"time"
 )
 
@@ -129,8 +130,7 @@ func (db *DB) AccountPlan(a *Account) (*Plan, error) {
 // need a distinct-chunk walk per push).
 func (db *DB) AccountLogicalBytes(accountID int64) (int64, error) {
 	var n int64
-	err := db.r.QueryRow(`SELECT COALESCE(SUM(p.nar_size),0) FROM paths p
-		JOIN caches c ON c.id = p.cache_id WHERE c.account_id=?`, accountID).Scan(&n)
+	err := db.r.QueryRow(accountLogicalQuery, accountID).Scan(&n)
 	return n, err
 }
 
@@ -162,6 +162,37 @@ func (db *DB) Setting(key string) string {
 	return v
 }
 
+// Keys of the instance settings.
+const (
+	SettingInstanceCap     = "instance_max_bytes"  // ceiling on stored bytes across every cache
+	SettingCacheRetention  = "default_retention"   // seconds a new cache keeps a path
+	SettingDefaultPlan     = "default_plan"        // plan a signup lands on
+	SettingMaxTokenTTL     = "max_token_ttl"       // seconds, the longest a token may live
+	SettingRegistrations   = "allow_registrations" // whether anyone may sign up
+	SettingRequireApproval = "require_approval"    // whether a signup waits for an admin
+)
+
+// SettingInt reads a rule as a non-negative count of bytes or seconds. Zero
+// (and anything unparseable) means "no rule", which is the default for all of
+// them: a fresh instance imposes nothing.
+func (db *DB) SettingInt(key string) int64 {
+	n, err := strconv.ParseInt(db.Setting(key), 10, 64)
+	if err != nil || n < 0 {
+		return 0
+	}
+	return n
+}
+
+// InstanceCap is the ceiling on everything stored, from the rule when set and
+// the configured limits.total otherwise: the config value is the floor an
+// operator boots with, the rule is what they can change while it runs.
+func (db *DB) InstanceCap(configured int64) int64 {
+	if n := db.SettingInt(SettingInstanceCap); n > 0 {
+		return n
+	}
+	return configured
+}
+
 // SetSetting upserts one instance setting.
 func (db *DB) SetSetting(key, value string) error {
 	return db.write(func(tx *sql.Tx) error {
@@ -181,3 +212,6 @@ func (db *DB) SettingBool(key string, def bool) bool {
 	}
 	return def
 }
+
+// EgressMonth is the accounting month t falls in, as account_egress keys it.
+func EgressMonth(t time.Time) string { return t.UTC().Format("2006-01") }

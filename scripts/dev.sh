@@ -8,7 +8,7 @@
 # real store-path closure pushed into each cache, and enough admin/API calls
 # to fill the activities page. Ctrl-C stops everything.
 #
-#   just dev             # http://localhost:8090, admin / demo
+#   just dev             # http://localhost:8090, admin / demo-demo
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -17,10 +17,10 @@ URL="http://localhost:$PORT"
 APP="$URL"
 WORK="$PWD/tmp/dev"
 XILO=./tmp/xilo
-ADMIN_PW=demo
+ADMIN_PW=demo-demo
 
 # Fail on a missing tool now, not sixty seconds into a health-check loop.
-for tool in go templ just air curl; do
+for tool in go just air curl; do
 	command -v "$tool" >/dev/null || { echo "just dev needs '$tool' on PATH" >&2; exit 1; }
 done
 
@@ -32,13 +32,13 @@ if curl -fs -o /dev/null "$APP/healthz" 2>/dev/null; then
 fi
 
 echo "== building =="
-templ generate >/dev/null
+go tool templ generate >/dev/null
 just css >/dev/null
 go build -o "$XILO" ./cmd/xilo
 
 rm -rf "$WORK" && mkdir -p "$WORK/data" "$WORK/home/.config"
 cat > "$WORK/xilo.yaml" <<YAML
-listen: ":$PORT"
+listen: "127.0.0.1:$PORT"
 base_url: "$URL"
 data_dir: "$WORK/data"
 self_service: true

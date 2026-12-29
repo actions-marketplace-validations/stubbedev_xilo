@@ -4,7 +4,8 @@
 just release-patch   # or release-minor / release-major
 ```
 
-It refuses to run off the default branch, catches up with `origin` first, runs
+It refuses to run off the default branch or on a tree with uncommitted or
+untracked files, catches up with `origin` first, runs
 `just check`, resyncs the schema, `flake.lock` and `vendorHash` (committing any
 drift), pushes the branch, and only then tags and pushes the tag.
 `just release-preview` shows the next version numbers without doing anything.
@@ -35,16 +36,29 @@ git tag v1.2.3 && git push origin v1.2.3
 
 That one push does everything automatable:
 
-- **Release workflow** builds linux (amd64/arm64/riscv64) and darwin
-  (amd64/arm64) tarballs (version-less
+- **Release workflow** builds linux (amd64/arm64/riscv64), darwin (arm64) and
+  freebsd (amd64/arm64) tarballs (version-less
   asset names, so `releases/latest/download/xilo-<os>-<arch>.tar.gz` stays a
   stable install URL) and publishes the GitHub release with generated notes.
+- **Nix cache workflow** builds `packages.default` and `packages.xilo-cli` for
+  every system the flake has (riscv64 and FreeBSD on the x86_64-linux runner, by
+  Go cross-compilation, macOS on a macOS runner) and pushes them with their
+  closure to the cache in the `XILO_URL`/`XILO_CACHE` repository variables, with
+  the push token in the `XILO_TOKEN` secret. Its last job downloads every package
+  from the public cache into an empty store, so a green run means the release is
+  there. GitHub cancels a macOS job it finds no runner for; the run is then red
+  and starts the next one itself.
+- **Release cache workflow** asks the public cache for the packages of every
+  release from v2.0.0 on, once an hour, and starts the Nix cache workflow for a
+  release that misses one. The cache drops what nobody asks for within its
+  retention, and the hourly question counts as asking.
 - **Docker workflow** publishes `ghcr.io/stubbedev/xilo` tagged `latest`,
-  `<version>`, and the commit SHA.
-- **major-tag job** force-moves the floating major tag (`v1`) to the new
-  release, so `uses: stubbedev/xilo@v0` consumers get it immediately.
+  `<version>`, and the commit SHA. `latest` moves only here: a push to the
+  default branch publishes `master` and its SHA.
+- **major-tag job** force-moves the floating major tag (`v2`) to the new
+  release, so `uses: stubbedev/xilo@v2` consumers get it immediately.
 
-## GitHub Marketplace (composite action)
+## GitHub Marketplace (action)
 
 GitHub provides **no API** to publish an action release to the Marketplace —
 it is a checkbox in the release UI, gated on 2FA

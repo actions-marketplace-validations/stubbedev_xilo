@@ -1,0 +1,99 @@
+{
+  lib,
+  self,
+  withSystem,
+  ...
+}: let
+  builder = "x86_64-linux";
+  goTargets = {
+    riscv64-linux = {
+      GOOS = "linux";
+      GOARCH = "riscv64";
+    };
+    x86_64-freebsd = {
+      GOOS = "freebsd";
+      GOARCH = "amd64";
+    };
+    aarch64-freebsd = {
+      GOOS = "freebsd";
+      GOARCH = "arm64";
+    };
+  };
+
+  mkXilo = {
+    client,
+    goFor,
+    pkgs,
+  }:
+    (pkgs.buildGoModule.override {go = goFor pkgs;}) {
+      pname =
+        if client
+        then "xilo-cli"
+        else "xilo";
+      version = "0-unstable-${self.shortRev or "dirty"}";
+      src = lib.fileset.toSource {
+        root = ../.;
+        fileset = lib.fileset.difference (lib.fileset.gitTracked ../.) (
+          lib.fileset.unions [
+            ../flake.nix
+            ../flake.lock
+            ../nix
+          ]
+        );
+      };
+      vendorHash = "sha256-xNhu+ZZX/DiQgtyuxcx1APkgGTf88yAIc5vH/5hsDjw=";
+      proxyVendor = true;
+      subPackages = ["cmd/xilo"];
+      tags = lib.optional client "noserver";
+      overrideModAttrs = _: _: {preBuild = "";};
+      preBuild = lib.optionalString (!client) ''
+        GOOS="" GOARCH="" go build -o "$TMPDIR/templ" github.com/a-h/templ/cmd/templ
+        "$TMPDIR/templ" generate
+      '';
+      env.CGO_ENABLED = 0;
+      ldflags = ["-s" "-w" "-X main.version=${self.shortRev or "dev"}"];
+      meta = {
+        description =
+          if client
+          then "Self-hosted Nix binary cache (client CLI only)"
+          else "Self-hosted Nix binary cache";
+        homepage = "https://github.com/stubbedev/xilo";
+        mainProgram = "xilo";
+      };
+    };
+
+  crossCompile = target: drv:
+    drv.overrideAttrs (old: {
+      env = old.env // target;
+      doCheck = false;
+      postBuild = ''
+        mv "$GOPATH/bin/${target.GOOS}_${target.GOARCH}"/* "$GOPATH/bin/"
+        rmdir "$GOPATH/bin/${target.GOOS}_${target.GOARCH}"
+      '';
+    });
+
+  variants = build: {
+    xilo = build false;
+    xilo-cli = build true;
+  };
+in {
+  perSystem = {
+    goFor,
+    pkgs,
+    system,
+    ...
+  }: let
+    built =
+      if goTargets ? ${system}
+      then
+        withSystem builder (args:
+          variants (client:
+            crossCompile goTargets.${system} (mkXilo {
+              inherit client;
+              inherit (args) goFor pkgs;
+            })))
+      else variants (client: mkXilo {inherit client goFor pkgs;});
+  in {
+    packages = built // {default = built.xilo;};
+  };
+}

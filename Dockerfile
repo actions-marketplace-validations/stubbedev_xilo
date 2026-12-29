@@ -20,21 +20,12 @@ COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
 ARG VERSION=docker
-# Admin CSS is a generated artifact (not committed); build it before compiling
-# since it's embedded via go:embed. Tailwind standalone CLI, musl build —
-# pinned (releases/latest broke: v4.3+ binaries link libstdc++/libgcc
-# dynamically), with those runtime libs installed for the same reason.
-ARG TAILWIND_VERSION=v4.3.2
-RUN apk add --no-cache bash libstdc++ libgcc \
- && wget -qO /usr/local/bin/tailwindcss https://github.com/tailwindlabs/tailwindcss/releases/download/${TAILWIND_VERSION}/tailwindcss-linux-x64-musl \
- && chmod +x /usr/local/bin/tailwindcss \
- && sh scripts/build-css.sh
 # Views are generated at build time (*_templ.go is not committed); templ's
 # version comes from go.mod so it can't drift.
-RUN go run github.com/a-h/templ/cmd/templ@$(go list -m -f '{{.Version}}' github.com/a-h/templ) generate
+RUN go tool templ generate
 RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o /xilo ./cmd/xilo
 
-FROM gcr.io/distroless/static-debian12
+FROM gcr.io/distroless/static-debian13
 COPY --from=build /xilo /xilo
 # Defaults: config at /xilo.yaml (mount to override), data + local storage at
 # /data (declare as a volume), listen on 8080.

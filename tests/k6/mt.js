@@ -80,7 +80,7 @@ function mintToken(account, cache, name) {
 }
 
 // pushOne uploads a 1 MiB path (2 × 512 KiB chunks) to account/cache and
-// returns the put-path status. 1 MiB matches the smallest expressible plan
+// returns the status of the first refusal, or of put-path. 1 MiB matches the smallest expressible plan
 // storage cap (the plan form's minimum unit is MiB), so the first push lands
 // and the second trips the quota.
 function pushOne(account, cache, seed, tok) {
@@ -93,8 +93,10 @@ function pushOne(account, cache, seed, tok) {
   cn.update(c0);
   cn.update(c1);
   const narHex = cn.digest("hex");
-  http.put(`${BASE}/c/${account}/${cache}/api/chunk/${h0}`, c0, { headers: bearer(tok) });
-  http.put(`${BASE}/c/${account}/${cache}/api/chunk/${h1}`, c1, { headers: bearer(tok) });
+  for (const [hash, chunk] of [[h0, c0], [h1, c1]]) {
+    const put = http.put(`${BASE}/c/${account}/${cache}/api/chunk/${hash}`, chunk, { headers: bearer(tok) });
+    if (put.status !== 200) return put.status;
+  }
   const res = http.put(`${BASE}/c/${account}/${cache}/api/path`,
     JSON.stringify({
       storePath: storePathFor(seed), narHash: `sha256:${narHex}`, narSize: 2 * half,
@@ -148,7 +150,7 @@ export default function () {
   const settings = http.get(`${BASE}/admin/settings`);
   const am = String(settings.body).match(/users\/(\d+)\/approve/);
   if (!am) fail("no pending approve form for alice");
-  const aliceId = am[1]; // reused later for the member-quota check
+  const aliceId = am[1];
   res = http.post(`${BASE}/admin/users/${aliceId}/approve`);
   must(res, "owner approves alice", (r) => r.status === 200);
   logout();
@@ -165,7 +167,7 @@ export default function () {
   res = http.get(`${BASE}/c/alice/ac2/nix-cache-info`);
   must(res, "alice cache #2 blocked by plan quota", (r) => r.status === 404);
 
-  // ---------- alice: storage quota (plan caps logical bytes at 8192) ----------
+  // ---------- alice: storage quota (plan caps logical bytes at 1 MiB) ----------
   const aliceTok = mintToken("alice", "ac1", "alice-tok");
   const s1 = pushOne("alice", "ac1", 5101, aliceTok);
   must({ status: s1 }, "first push under quota accepted", () => s1 === 200);
@@ -197,8 +199,8 @@ export default function () {
   res = http.post(`${BASE}/admin/neworg`, { name: "borg" });
   must(res, "bob creates org (plan allows)", (r) => r.status === 200);
   // borg starts with bob as its only member; plan caps members at 1, so
-  // adding alice (by numeric user id) is refused with the quota message.
-  res = http.post(`${BASE}/admin/org/borg/members`, { user_id: aliceId, role: "user" });
+  // adding alice is refused with the quota message.
+  res = http.post(`${BASE}/admin/org/borg/members`, { user: "alice", role: "user" });
   must(res, "member add blocked by plan quota", (r) => String(r.body).includes("at most"));
   logout();
 

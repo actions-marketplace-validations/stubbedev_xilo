@@ -5,21 +5,43 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 // Perms carried by tokens. pull/push gate the cache protocol; the rest gate
 // the management API (attic parity: create/configure/destroy per scope,
 // admin = full instance control).
-var ValidPerms = []string{"pull", "push", "create", "configure", "destroy", "admin"}
+const (
+	PermPull      = "pull"
+	PermPush      = "push"
+	PermCreate    = "create"
+	PermConfigure = "configure"
+	PermDestroy   = "destroy"
+	PermAdmin     = "admin"
+
+	// PermManage is shorthand for ManagePerms, never stored.
+	PermManage = "manage"
+)
+
+// What a token's state is called wherever it is shown.
+const (
+	TokenActive  = "active"
+	TokenRevoked = "revoked"
+	TokenExpired = "expired"
+)
+
+var ValidPerms = []string{PermPull, PermPush, PermCreate, PermConfigure, PermDestroy, PermAdmin}
 
 // ManagePerms are the per-cache management permissions. The UI and CLI issue
 // them as one "manage" switch — three separate grants was a distinction no
 // operator ever wanted to make, and leaving them unmintable meant delegating
 // cache management required handing out instance root.
-var ManagePerms = []string{"create", "configure", "destroy"}
+var ManagePerms = []string{PermCreate, PermConfigure, PermDestroy}
 
 // ExpandPerms turns the "manage" shorthand into the three management perms it
 // stands for, dropping duplicates and anything not in ValidPerms.
@@ -54,6 +76,19 @@ type Token struct {
 	Created   int64
 }
 
+var ErrBadTokenScope = errors.New("invalid token scope")
+
+const maxTokenName = 128
+
+// ErrBadTokenName refuses a name a terminal, a mail or a log line would not show
+// as it is.
+var ErrBadTokenName = fmt.Errorf("token names are at most %d bytes of printable text", maxTokenName)
+
+func validTokenName(s string) bool {
+	return len(s) <= maxTokenName && utf8.ValidString(s) &&
+		!strings.ContainsFunc(s, func(r rune) bool { return !unicode.IsPrint(r) })
+}
+
 // CreateToken generates a new secret (returned ONCE, only its hash is
 // stored). A token is valid for exactly one cache: an instance token
 // (accountID 0) names it "account/cache", an account token by its bare name.
@@ -65,13 +100,21 @@ func (db *DB) CreateToken(accountID int64, name string, caches, perms []string, 
 	}
 	secret = base64.RawURLEncoding.EncodeToString(raw)
 	if perms = ExpandPerms(perms); len(perms) == 0 {
-		perms = []string{"pull"}
+		perms = []string{PermPull}
 	}
 	if caches, err = scopeOne(accountID, caches, perms); err != nil {
 		return "", nil, err
 	}
+	if !validTokenName(name) {
+		return "", nil, ErrBadTokenName
+	}
 	t = &Token{AccountID: accountID, Name: name, Caches: caches, Perms: perms, Expires: expires, Created: time.Now().Unix()}
 	err = db.write(func(tx *sql.Tx) error {
+		if accountID != 0 {
+			if err := lockAccount(tx, accountID); err != nil {
+				return err
+			}
+		}
 		return tx.QueryRow(
 			`INSERT INTO tokens (account_id,name,hash,caches,perms,revoked,expires,created) VALUES (?,?,?,?,?,0,?,?) RETURNING id`,
 			t.AccountID, t.Name, db.HashToken(secret), strings.Join(caches, ","), strings.Join(perms, ","), t.Expires, t.Created).Scan(&t.ID)
@@ -87,6 +130,14 @@ const tokenFrom = ` FROM tokens t LEFT JOIN accounts a ON a.id = t.account_id `
 
 func (db *DB) ListTokens() ([]Token, error) {
 	return db.listTokens(`SELECT ` + tokenCols + tokenFrom + `ORDER BY t.id`)
+}
+
+func (db *DB) HasTokens() (bool, error) {
+	var has bool
+	if err := db.r.QueryRow(`SELECT EXISTS (SELECT 1 FROM tokens)`).Scan(&has); err != nil {
+		return false, fmt.Errorf("check for tokens: %w", err)
+	}
+	return has, nil
 }
 
 // ListAccountTokens lists tokens owned by one account.
@@ -140,8 +191,11 @@ func (db *DB) GetToken(id int64) (*Token, error) {
 // UpdateToken rewrites a token's metadata (name, scope, perms, expiry). The
 // secret itself is immutable — rotating credentials means a new token.
 func (db *DB) UpdateToken(id int64, name string, caches, perms []string, expires int64) error {
+	if !validTokenName(name) {
+		return ErrBadTokenName
+	}
 	if perms = ExpandPerms(perms); len(perms) == 0 {
-		perms = []string{"pull"}
+		perms = []string{PermPull}
 	}
 	var accountID int64
 	if err := db.r.QueryRow(`SELECT account_id FROM tokens WHERE id=?`, id).Scan(&accountID); err != nil {
@@ -170,10 +224,25 @@ func (db *DB) RevokeToken(id int64) error {
 	})
 }
 
+const tokenByHashQuery = `SELECT ` + tokenCols + tokenFrom + `WHERE t.hash=?`
+
+// TokenByHash fetches a token by the hash of its secret (see HashToken),
+// whether or not it is still live.
+func (db *DB) TokenByHash(hash string) (*Token, error) {
+	t, err := scanToken(db.r.QueryRow(tokenByHashQuery, hash))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	return t, err
+}
+
+// Live reports whether the token still grants anything.
+func (t *Token) Live(now int64) bool { return !t.Revoked && !t.Expired(now) }
+
 // lookupLive fetches a live (not revoked/expired) token by secret.
 func (db *DB) lookupLive(secret string, now int64) (*Token, bool) {
-	t, err := scanToken(db.r.QueryRow(`SELECT `+tokenCols+tokenFrom+`WHERE t.hash=?`, db.HashToken(secret)))
-	if err != nil || t.Revoked || t.Expired(now) {
+	t, err := db.TokenByHash(db.HashToken(secret))
+	if err != nil || !t.Live(now) {
 		return nil, false
 	}
 	return t, true
@@ -190,14 +259,9 @@ func (db *DB) TokenBySecret(secret string, now int64) (*Token, bool) {
 	return db.lookupLive(secret, now)
 }
 
-// Authorize reports whether the secret grants perm on account/cache. A single
-// indexed read on the pool — cheap enough to run per request, and revocation
-// is always seen because there is no cache to invalidate.
-func (db *DB) Authorize(secret, account, cache, perm string, now int64) bool {
-	t, ok := db.lookupLive(secret, now)
-	if !ok {
-		return false
-	}
+// Allows reports whether the token grants perm on account/cache. It does not
+// ask whether the token is live.
+func (t *Token) Allows(perm, account, cache string) bool {
 	return slices.Contains(t.Perms, perm) && t.allowsCache(account, cache)
 }
 
@@ -218,19 +282,19 @@ func (t *Token) allowsCache(account, cache string) bool {
 // Admin-only (management) tokens have no cache scope and store "*" — the
 // cache protocol never consults it.
 func scopeOne(accountID int64, caches, perms []string) ([]string, error) {
-	adminOnly := !slices.ContainsFunc(perms, func(p string) bool { return p != "admin" })
+	adminOnly := !slices.ContainsFunc(perms, func(p string) bool { return p != PermAdmin })
 	if adminOnly {
 		return []string{"*"}, nil
 	}
 	if len(caches) != 1 || caches[0] == "*" || strings.HasSuffix(caches[0], "/*") {
-		return nil, errors.New("token scope must name exactly one cache")
+		return nil, fmt.Errorf("%w: name exactly one cache", ErrBadTokenScope)
 	}
 	c := caches[0]
 	if accountID == 0 && !strings.Contains(c, "/") {
-		return nil, errors.New("instance token scope must be account/cache: " + c)
+		return nil, fmt.Errorf("%w: an instance token takes account/cache, got %q", ErrBadTokenScope, c)
 	}
 	if accountID != 0 && strings.Contains(c, "/") {
-		return nil, errors.New("account token scope must be a bare cache name: " + c)
+		return nil, fmt.Errorf("%w: an account token takes a bare cache name, got %q", ErrBadTokenScope, c)
 	}
 	return caches, nil
 }
@@ -239,7 +303,7 @@ func scopeOne(accountID int64, caches, perms []string) ([]string, error) {
 // "admin" perm — the gate for instance-wide management API calls.
 func (db *DB) AuthorizeAdmin(secret string, now int64) bool {
 	t, ok := db.lookupLive(secret, now)
-	return ok && slices.Contains(t.Perms, "admin")
+	return ok && slices.Contains(t.Perms, PermAdmin)
 }
 
 // AuthorizeNS reports whether the secret grants a management perm
@@ -250,8 +314,5 @@ func (db *DB) AuthorizeNS(secret, account, cache, perm string, now int64) bool {
 	if !ok {
 		return false
 	}
-	if slices.Contains(t.Perms, "admin") {
-		return true
-	}
-	return slices.Contains(t.Perms, perm) && t.allowsCache(account, cache)
+	return slices.Contains(t.Perms, PermAdmin) || t.Allows(perm, account, cache)
 }

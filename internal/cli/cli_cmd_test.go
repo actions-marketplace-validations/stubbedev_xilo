@@ -1,10 +1,9 @@
 package cli
 
-// Command-level tests: run the real cobra tree against a temp-dir config/DB,
-// capturing stdout (commands print with fmt.Printf).
-
 import (
+	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -12,19 +11,26 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stubbedev/xilo/internal/api"
+	"github.com/stubbedev/xilo/internal/config"
+	"github.com/stubbedev/xilo/internal/storage"
 	"github.com/stubbedev/xilo/internal/store"
 )
+
+// Command-level tests: run the real cobra tree against a temp-dir config/DB,
+// capturing stdout (commands print with fmt.Printf).
 
 // isolateEnv points HOME/XDG at temp dirs and clears xilo env vars so tests
 // never touch the real ~ or a real server config.
 func isolateEnv(t *testing.T) string {
 	t.Helper()
 	home := t.TempDir()
+	configPath = ""
 	t.Setenv("HOME", home)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
-	for _, v := range []string{"XILO_CONFIG", "XILO_URL", "XILO_TOKEN", "XILO_DATA_DIR", "XILO_LISTEN", "XILO_BASE_URL", "XILO_ADMIN_PASSWORD"} {
+	for _, v := range []string{envConfig, envURL, envToken, config.EnvDataDir, config.EnvListen, config.EnvBaseURL, config.EnvAdminPassword} {
 		t.Setenv(v, "")
 		os.Unsetenv(v)
 	}
@@ -81,7 +87,7 @@ func TestCacheLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out, "created cache default/foo") || !strings.Contains(out, "trusted-public-keys = foo:") {
+	if !strings.Contains(out, "created cache default/foo") || !strings.Contains(out, "trusted-public-keys = localhost/default/foo-1:") {
 		t.Fatalf("create output: %q", out)
 	}
 
@@ -201,21 +207,67 @@ func TestGCCommand(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out, "evicted 0 paths older than 1h0m0s") || !strings.Contains(out, "removed 0 chunks, freed 0 bytes") {
+	if !strings.Contains(out, "evicted 0 paths\n") || !strings.Contains(out, "removed 0 chunks, freed 0 bytes") {
 		t.Fatalf("gc output: %q", out)
 	}
 }
 
-func TestGCBadGraceFallsBack(t *testing.T) {
+func TestLocalGCEnforcesTheCacheCapAndCacheInfoShowsIt(t *testing.T) {
 	isolateEnv(t)
-	cfg := writeConfig(t, "gc:\n  grace: banana\n")
+	cfg := writeConfig(t, "")
+	if _, err := runRoot(t, "--config", cfg, "cache", "create", "acct/c"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runRoot(t, "--config", cfg, "cache", "configure", "acct/c", "--max-size", "250B"); err != nil {
+		t.Fatal(err)
+	}
+
+	db, err := store.Open(filepath.Join(filepath.Dir(cfg), "data", "xilo.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ca, err := db.GetCache(context.Background(), "acct", "c")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().Unix()
+	for i := range 4 {
+		h := fmt.Sprintf("chunk%d", i)
+		sh := fmt.Sprintf("%032d", i)
+		if err := db.PutChunk(store.DefaultStorage, h, 100, 100, storage.ChunkKey(h), 1); err != nil {
+			t.Fatal(err)
+		}
+		p := &store.Path{StorePath: "/nix/store/" + sh + "-p", NarHash: "sha256:h", NarSize: 100, Chunks: []string{h}}
+		if err := db.PutPath(ca.ID, sh, p); err != nil {
+			t.Fatal(err)
+		}
+		db.TouchPaths(ca.ID, []string{sh}, now+int64(i), 0)
+	}
+	db.Close()
 
 	out, err := runRoot(t, "--config", cfg, "gc")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out, `bad gc.grace "banana", using 1h`) {
+	if !strings.Contains(out, "evicted 2 paths\n") || !strings.Contains(out, "removed 2 chunks, freed 200 bytes") {
 		t.Fatalf("gc output: %q", out)
+	}
+	out, err = runRoot(t, "--config", cfg, "cache", "info", "acct/c")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "paths:       2\n") || !strings.Contains(out, "physical:    200 bytes") {
+		t.Fatalf("cache info after gc: %q", out)
+	}
+}
+
+func TestGCBadGraceRefusesToRun(t *testing.T) {
+	isolateEnv(t)
+	cfg := writeConfig(t, "gc:\n  grace: banana\n")
+
+	_, err := runRoot(t, "--config", cfg, "gc")
+	if err == nil || !strings.Contains(err.Error(), `gc.grace: bad duration "banana"`) {
+		t.Fatalf("err = %v, want the bad gc.grace named", err)
 	}
 }
 
@@ -251,7 +303,7 @@ func TestLoginSavesClientConfig(t *testing.T) {
 
 func TestLoginTokenFromEnv(t *testing.T) {
 	isolateEnv(t)
-	t.Setenv("XILO_TOKEN", "envtok")
+	t.Setenv(envToken, "envtok")
 	if _, err := runRoot(t, "login", "http://srv"); err != nil {
 		t.Fatal(err)
 	}
@@ -269,7 +321,7 @@ func cacheConfigServer(t *testing.T, public bool) *httptest.Server {
 			return
 		}
 		json.NewEncoder(w).Encode(api.ConfigResp{
-			PublicKey: parts[2] + ":KEYDATA",
+			PublicKey: testKey(parts[2]),
 			Public:    public,
 		})
 	}))
@@ -286,15 +338,15 @@ func TestUseAddAndRemove(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out, "added "+srv.URL+"/c/default/c1 to nix.conf") {
+	if !strings.Contains(out, "added "+srv.URL+api.Link(api.RouteBinaryCache, "default", "c1")+" to nix.conf") {
 		t.Fatalf("use output: %q", out)
 	}
 	body, err := os.ReadFile(nixConf)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(body), "extra-substituters = "+srv.URL+"/c/default/c1") ||
-		!strings.Contains(string(body), "extra-trusted-public-keys = c1:KEYDATA") {
+	if !strings.Contains(string(body), "extra-substituters = "+srv.URL+api.Link(api.RouteBinaryCache, "default", "c1")) ||
+		!strings.Contains(string(body), "extra-trusted-public-keys = "+testKey("c1")) {
 		t.Fatalf("nix.conf: %q", body)
 	}
 
@@ -303,8 +355,8 @@ func TestUseAddAndRemove(t *testing.T) {
 		t.Fatal(err)
 	}
 	body, _ = os.ReadFile(nixConf)
-	if !strings.Contains(string(body), srv.URL+"/c/default/c1 "+srv.URL+"/c/default/c2") ||
-		!strings.Contains(string(body), "c1:KEYDATA c2:KEYDATA") {
+	if !strings.Contains(string(body), srv.URL+api.Link(api.RouteBinaryCache, "default", "c1")+" "+srv.URL+api.Link(api.RouteBinaryCache, "default", "c2")) ||
+		!strings.Contains(string(body), testKey("c1")+" "+testKey("c2")) {
 		t.Fatalf("nix.conf after second use: %q", body)
 	}
 
@@ -313,15 +365,15 @@ func TestUseAddAndRemove(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out, "removed "+srv.URL+"/c/default/c1 from nix.conf") {
+	if !strings.Contains(out, "removed "+srv.URL+api.Link(api.RouteBinaryCache, "default", "c1")+" from nix.conf") {
 		t.Fatalf("remove output: %q", out)
 	}
 	body, _ = os.ReadFile(nixConf)
 	s := string(body)
-	if strings.Contains(s, srv.URL+"/c/default/c1") || strings.Contains(s, "c1:KEYDATA") {
+	if strings.Contains(s, srv.URL+api.Link(api.RouteBinaryCache, "default", "c1")) || strings.Contains(s, testKey("c1")) {
 		t.Fatalf("c1 not removed: %q", s)
 	}
-	if !strings.Contains(s, srv.URL+"/c/default/c2") || !strings.Contains(s, "c2:KEYDATA") {
+	if !strings.Contains(s, srv.URL+api.Link(api.RouteBinaryCache, "default", "c2")) || !strings.Contains(s, testKey("c2")) {
 		t.Fatalf("c2 lost during remove: %q", s)
 	}
 }
@@ -341,7 +393,7 @@ func TestUsePrivateCacheWritesNetrc(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(body), "machine "+hostOf(srv.URL)+" login xilo password pulltok") {
+	if !strings.Contains(string(body), "machine 127.0.0.1 login xilo password pulltok") {
 		t.Fatalf("netrc: %q", body)
 	}
 }
@@ -428,45 +480,6 @@ func TestOpenDBBadConfig(t *testing.T) {
 	}
 }
 
-func TestBootstrapAdmin(t *testing.T) {
-	isolateEnv(t)
-	db, err := store.Open(filepath.Join(t.TempDir(), "xilo.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-
-	// empty password -> no-op
-	if err := bootstrapAdmin(db, "", false); err != nil {
-		t.Fatal(err)
-	}
-	if db.UsersExist() {
-		t.Fatal("admin created from empty password")
-	}
-
-	if err := bootstrapAdmin(db, "hunter2", false); err != nil {
-		t.Fatal(err)
-	}
-	if !db.UsersExist() {
-		t.Fatal("admin not created")
-	}
-	u1, err := db.GetUserByName("admin")
-	if err != nil {
-		t.Fatal(err)
-	}
-	hash1 := u1.PassHash
-
-	// second bootstrap with a different password must not overwrite
-	if err := bootstrapAdmin(db, "other", false); err != nil {
-		t.Fatal(err)
-	}
-	u2, _ := db.GetUserByName("admin")
-	hash2 := u2.PassHash
-	if hash1 != hash2 {
-		t.Fatal("existing admin credential overwritten")
-	}
-}
-
 // Regression (issue #14): on a client machine — no config file, no saved login
 // — admin commands must fail with an explanatory error instead of creating a
 // data dir with a sqlite DB in the working directory.
@@ -518,53 +531,6 @@ func TestClientCommandsWithoutServer(t *testing.T) {
 	}
 }
 
-func TestDefaultConfig(t *testing.T) {
-	isolateEnv(t)
-
-	// 1. explicit env wins
-	t.Setenv("XILO_CONFIG", "/some/where/xilo.yaml")
-	if got := defaultConfig(); got != "/some/where/xilo.yaml" {
-		t.Fatalf("env: %q", got)
-	}
-	t.Setenv("XILO_CONFIG", "")
-	os.Unsetenv("XILO_CONFIG")
-
-	// 2. xilo.yaml in cwd
-	cwd := t.TempDir()
-	t.Chdir(cwd)
-	if err := os.WriteFile(filepath.Join(cwd, "xilo.yaml"), []byte("{}"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if got := defaultConfig(); got != "xilo.yaml" {
-		t.Fatalf("cwd: %q", got)
-	}
-
-	// 3. XDG user config
-	if err := os.Remove(filepath.Join(cwd, "xilo.yaml")); err != nil {
-		t.Fatal(err)
-	}
-	xdgPath := filepath.Join(os.Getenv("XDG_CONFIG_HOME"), "xilo", "xilo.yaml")
-	if err := os.MkdirAll(filepath.Dir(xdgPath), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(xdgPath, []byte("{}"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if got := defaultConfig(); got != xdgPath {
-		t.Fatalf("xdg: %q, want %q", got, xdgPath)
-	}
-
-	// 4. final fallback (only assertable when /etc/xilo/xilo.yaml is absent)
-	if err := os.Remove(xdgPath); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat("/etc/xilo/xilo.yaml"); os.IsNotExist(err) {
-		if got := defaultConfig(); got != "xilo.yaml" {
-			t.Fatalf("fallback: %q", got)
-		}
-	}
-}
-
 func TestRootHasSubcommands(t *testing.T) {
 	isolateEnv(t)
 	root := Root()
@@ -584,7 +550,6 @@ func TestRootHasSubcommands(t *testing.T) {
 }
 
 func TestConfigDirFallback(t *testing.T) {
-	// UserConfigDir errors when both XDG_CONFIG_HOME and HOME are unset.
 	t.Setenv("XDG_CONFIG_HOME", "")
 	t.Setenv("HOME", "")
 	os.Unsetenv("XDG_CONFIG_HOME")
@@ -708,11 +673,11 @@ func TestResolveRefUsesWhoami(t *testing.T) {
 	isolateEnv(t)
 	var account string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/api/v1/whoami" {
+		if r.URL.Path != api.RouteWhoami {
 			http.Error(w, "unexpected path "+r.URL.Path, http.StatusNotFound)
 			return
 		}
-		if r.Header.Get("Authorization") != "Bearer tok" {
+		if r.Header.Get(api.HeaderAuthorization) != "Bearer tok" {
 			http.Error(w, "bad token", http.StatusUnauthorized)
 			return
 		}
@@ -739,5 +704,22 @@ func TestResolveRefUsesWhoami(t *testing.T) {
 	if _, err := resolveRef(srv.URL, "", "web"); err == nil ||
 		!strings.Contains(err.Error(), "<account>/web") {
 		t.Fatalf("no token: err = %v", err)
+	}
+}
+
+func TestConfigDirFollowsXDGOnEveryPlatform(t *testing.T) {
+	home := isolateEnv(t)
+	os.Unsetenv("XDG_CONFIG_HOME")
+	if got, want := configDir(), filepath.Join(home, ".config"); got != want {
+		t.Fatalf("XDG_CONFIG_HOME unset: configDir = %q, want %q (where nix reads nix.conf)", got, want)
+	}
+	t.Setenv("XDG_CONFIG_HOME", "relative/dir")
+	if got, want := configDir(), filepath.Join(home, ".config"); got != want {
+		t.Fatalf("relative XDG_CONFIG_HOME must be ignored: configDir = %q, want %q", got, want)
+	}
+	custom := filepath.Join(home, "xdg")
+	t.Setenv("XDG_CONFIG_HOME", custom)
+	if got := configDir(); got != custom {
+		t.Fatalf("configDir = %q, want %q", got, custom)
 	}
 }

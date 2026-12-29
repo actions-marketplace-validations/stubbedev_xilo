@@ -90,7 +90,7 @@ func NewClient(base, cache, token string, jobsOverride int) *Client {
 		cache:        cache,
 		token:        token,
 		jobsOverride: jobsOverride,
-		externalDump: os.Getenv("XILO_EXTERNAL_DUMP") == "1",
+		externalDump: os.Getenv(EnvExternalDump) == "1",
 	}
 }
 
@@ -156,9 +156,12 @@ func (c *Client) Push(ctx context.Context, paths []string) error {
 			skipped++
 			continue
 		}
-		h := narinfo.StoreHash(in.Path)
-		byHash[h] = in
-		refs = append(refs, api.PathRef{Hash: h, NarHash: in.NarHash})
+		ref, err := in.pathRef()
+		if err != nil {
+			return err
+		}
+		byHash[ref.Hash] = in
+		refs = append(refs, ref)
 	}
 	missing, err := c.missingPaths(ctx, refs)
 	if err != nil {
@@ -199,10 +202,24 @@ func (c *Client) Push(ctx context.Context, paths []string) error {
 	// full round trip every window, which is what this replaced.
 	c.win = make(chan struct{}, max(2, c.jobs))
 
+	plan, err := planPublish(missing, byHash)
+	if err != nil {
+		return err
+	}
 	var done atomic.Int64
-	err = eachParallel(missing, c.jobs, func(h string) error {
+	err = eachParallel(plan.order, c.jobs, func(h string) error {
 		in := byHash[h]
-		if err := c.pushOne(ctx, in, params); err != nil {
+		err := c.pushOne(ctx, in, params, func(req api.PathReq) error {
+			if err := plan.await(ctx, h); err != nil {
+				return err
+			}
+			return c.putPath(ctx, req)
+		})
+		plan.finish(h, err)
+		if errors.Is(err, errReferenceNotPushed) {
+			return nil
+		}
+		if err != nil {
 			return fmt.Errorf("%s: %w", in.Path, err)
 		}
 		c.progress(int(done.Add(1)), len(missing))
@@ -273,10 +290,10 @@ type dumpOpts struct {
 //     with the filter off.
 //
 // At most three attempts, and each transition is driven by a distinct cause.
-func (c *Client) pushOne(ctx context.Context, in pathInfo, params chunk.Params) error {
+func (c *Client) pushOne(ctx context.Context, in pathInfo, params chunk.Params, publish func(api.PathReq) error) error {
 	storeHash := narinfo.StoreHash(in.Path)
 	if order := loadManifest(params, storeHash, in.NarHash); order != nil {
-		err := c.putPath(ctx, in.pathReq(order))
+		err := publish(in.pathReq(order))
 		if err == nil {
 			return nil
 		}
@@ -286,7 +303,7 @@ func (c *Client) pushOne(ctx context.Context, in pathInfo, params chunk.Params) 
 	}
 	o := dumpOpts{external: c.externalDump}
 	for attempt := 0; ; attempt++ {
-		err := c.dumpPush(ctx, in, params, o)
+		err := c.dumpPush(ctx, in, params, o, publish)
 		switch {
 		case err == nil:
 			return nil
@@ -304,14 +321,14 @@ func (c *Client) pushOne(ctx context.Context, in pathInfo, params chunk.Params) 
 }
 
 // dumpPush dumps the NAR once and uploads what the server needs.
-func (c *Client) dumpPush(ctx context.Context, in pathInfo, params chunk.Params, o dumpOpts) error {
+func (c *Client) dumpPush(ctx context.Context, in pathInfo, params chunk.Params, o dumpOpts, publish func(api.PathReq) error) error {
 	filter := c.filter
 	if o.pessimistic {
 		filter = nil
 	}
 	// Small NARs are stored as a single chunk — skip CDC overhead entirely.
 	if in.NarSize < uint64(c.narThreshold) {
-		return c.pushWhole(ctx, in, params, filter, o)
+		return c.pushWhole(ctx, in, params, filter, o, publish)
 	}
 
 	p := &pathPush{c: c}
@@ -366,7 +383,7 @@ func (c *Client) dumpPush(ctx context.Context, in pathInfo, params chunk.Params,
 		return err
 	}
 
-	if err := c.putPath(ctx, in.pathReq(order)); err != nil {
+	if err := publish(in.pathReq(order)); err != nil {
 		return err
 	}
 	saveManifest(params, narinfo.StoreHash(in.Path), in.NarHash, order)
@@ -433,7 +450,7 @@ func (p *pathPush) flush(ctx context.Context, window []chunk.Chunk) {
 		for i, ch := range window {
 			hashes[i] = ch.Hash
 		}
-		need, err := p.c.missing(ctx, "get-missing-chunks", hashes)
+		need, err := p.c.missing(ctx, api.RouteMissingChunks, hashes)
 		if err != nil {
 			p.fail(err)
 			return
@@ -454,7 +471,7 @@ func (p *pathPush) flush(ctx context.Context, window []chunk.Chunk) {
 var errAbort = errors.New("aborted")
 
 // pushWhole uploads a small NAR as one chunk.
-func (c *Client) pushWhole(ctx context.Context, in pathInfo, params chunk.Params, filter *bloom.Filter, o dumpOpts) error {
+func (c *Client) pushWhole(ctx context.Context, in pathInfo, params chunk.Params, filter *bloom.Filter, o dumpOpts, publish func(api.PathReq) error) error {
 	data, err := dumpAll(ctx, in.Path, o.external)
 	if err != nil {
 		return err
@@ -466,7 +483,7 @@ func (c *Client) pushWhole(ctx context.Context, in pathInfo, params chunk.Params
 	ch := chunk.Chunk{Hash: chunk.Hash(data), Data: data}
 	have := filter != nil && filter.Has(ch.Hash)
 	if filter == nil {
-		miss, err := c.missing(ctx, "get-missing-chunks", []string{ch.Hash})
+		miss, err := c.missing(ctx, api.RouteMissingChunks, []string{ch.Hash})
 		if err != nil {
 			return err
 		}
@@ -477,11 +494,22 @@ func (c *Client) pushWhole(ctx context.Context, in pathInfo, params chunk.Params
 			return err
 		}
 	}
-	if err := c.putPath(ctx, in.pathReq([]string{ch.Hash})); err != nil {
+	if err := publish(in.pathReq([]string{ch.Hash})); err != nil {
 		return err
 	}
 	saveManifest(params, narinfo.StoreHash(in.Path), in.NarHash, []string{ch.Hash})
 	return nil
+}
+
+func (in pathInfo) pathRef() (api.PathRef, error) {
+	narHash, err := narinfo.NarHash(in.NarHash)
+	if err != nil {
+		return api.PathRef{}, fmt.Errorf("nar hash of %s: %w", in.Path, err)
+	}
+	return api.PathRef{
+		Hash:        narinfo.StoreHash(in.Path),
+		Fingerprint: narinfo.FingerprintDigest(in.Path, narHash, in.NarSize, in.References),
+	}, nil
 }
 
 func (in pathInfo) pathReq(chunks []string) api.PathReq {
@@ -533,12 +561,37 @@ func eachParallel[T any](items []T, jobs int, fn func(T) error) error {
 // ---- nix invocations ----
 
 func queryClosure(ctx context.Context, paths []string) ([]pathInfo, error) {
-	args := append([]string{"path-info", "--recursive", "--json"}, paths...)
+	args := append([]string{"path-info", "--recursive", "--json", "--"}, paths...)
 	out, err := exec.CommandContext(ctx, "nix", args...).Output()
 	if err != nil {
 		return nil, fmt.Errorf("nix path-info: %w", cmdErr(err))
 	}
 	return parsePathInfo(out)
+}
+
+// validPaths returns the paths the store holds as valid, in their order. A
+// build that failed still drops its lock, so the store watcher sees output
+// paths that never became valid; pushing one would fail its whole batch.
+func validPaths(ctx context.Context, paths []string) ([]string, error) {
+	if len(paths) == 0 {
+		return nil, nil
+	}
+	args := append([]string{"--check-validity", "--print-invalid"}, paths...)
+	out, err := exec.CommandContext(ctx, "nix-store", args...).Output()
+	if err != nil {
+		return nil, fmt.Errorf("nix-store --check-validity: %w", cmdErr(err))
+	}
+	invalid := map[string]bool{}
+	for line := range strings.Lines(string(out)) {
+		invalid[strings.TrimSpace(line)] = true
+	}
+	valid := make([]string, 0, len(paths))
+	for _, p := range paths {
+		if !invalid[p] {
+			valid = append(valid, p)
+		}
+	}
+	return valid, nil
 }
 
 func parsePathInfo(out []byte) ([]pathInfo, error) {
@@ -580,7 +633,7 @@ func checkNarHash(o dumpOpts, in pathInfo, sum []byte) error {
 	if err != nil {
 		return nil // unparseable record: let the server be the judge
 	}
-	if got := "sha256:" + narinfo.Base32Encode(sum); got != want {
+	if got := narinfo.HashPrefix + narinfo.Base32Encode(sum); got != want {
 		return fmt.Errorf("%w: %s (got %s, nix says %s)", errNarMismatch, in.Path, got, want)
 	}
 	return nil

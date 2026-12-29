@@ -8,7 +8,7 @@
     },
     "base_url": {
       "type": "string",
-      "description": "Public base URL clients reach this cache at, e.g.\n\"https://cache.example.com\". Used to render setup snippets in the admin\nUI. Defaults to http://localhost\u003clisten\u003e when empty."
+      "description": "Public base URL clients reach this cache at, e.g.\n\"https://cache.example.com\". Used to render setup snippets in the admin\nUI, and its host prefixes the name of every signing key a cache is given\n(\"cache.example.com/\u003caccount\u003e/\u003ccache\u003e-1\"). Defaults to\nhttp://localhost\u003clisten\u003e when empty."
     },
     "data_dir": {
       "type": "string",
@@ -309,6 +309,10 @@
         "audit_retention": {
           "type": "string",
           "description": "Delete activity entries older than this on each sweep. Empty defaults\nto one year (\"8760h\"); \"0\" keeps entries forever."
+        },
+        "min_free": {
+          "type": "string",
+          "description": "Free-space floor for local storage backends, as a share of the\nfilesystem (\"10%\") or a size (\"50GB\"). When a sweep finds less free\nspace than this, it evicts least-recently-pulled paths stored on that\nbackend until enough is reclaimable, then sweeps their chunks.\nEmpty/\"0\" disables it."
         }
       },
       "additionalProperties": false,
@@ -317,9 +321,34 @@
         "interval",
         "retention",
         "grace",
-        "audit_retention"
+        "audit_retention",
+        "min_free"
       ],
       "description": "Background garbage collection."
+    },
+    "fsck": {
+      "properties": {
+        "interval": {
+          "type": "string",
+          "description": "How often to run the pass. Empty/\"0\" (default) never runs it."
+        },
+        "content": {
+          "type": "boolean",
+          "description": "Re-hash every blob, not only confirm it exists. Catches corruption an\nexistence check cannot see; reads every byte of every backend."
+        },
+        "repair": {
+          "type": "boolean",
+          "description": "Drop the rows of confirmed-bad chunks and the paths referencing them, so\na re-push restores them. Only a confirmed absence or corruption counts:\nan unreachable backend aborts the pass instead."
+        }
+      },
+      "additionalProperties": false,
+      "type": "object",
+      "required": [
+        "interval",
+        "content",
+        "repair"
+      ],
+      "description": "Background consistency check of chunk rows against stored bytes."
     },
     "parallelism": {
       "type": "integer",
@@ -335,6 +364,13 @@
     "trusted_proxy_hops": {
       "type": "integer",
       "description": "Number of trusted reverse-proxy hops in front of xilo. The real client\nIP for rate limiting is read as the Nth-from-last entry of\nX-Forwarded-For (the entry your proxy appends), so a client cannot forge\nit by sending its own leftmost entries. 0 (default) trusts one colocated\nproxy; set 2+ for chained proxies (each must append, not overwrite, XFF);\n-1 disables proxy trust entirely and keys on the raw socket peer."
+    },
+    "trusted_proxies": {
+      "items": {
+        "type": "string"
+      },
+      "type": "array",
+      "description": "Networks (CIDR, or a single address) a reverse proxy may connect from.\nOnly a peer in one of them has its X-Forwarded-For or X-Real-IP believed.\nEmpty = any loopback, private or link-local address, which on a shared\nnetwork lets every neighbour name its own IP; list the proxy's address\nthere instead."
     },
     "security": {
       "properties": {
@@ -403,9 +439,11 @@
     "chunking",
     "compression",
     "gc",
+    "fsck",
     "parallelism",
     "upstream_keys",
     "trusted_proxy_hops",
+    "trusted_proxies",
     "security",
     "limits",
     "logging",

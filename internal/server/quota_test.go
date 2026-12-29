@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"testing"
@@ -16,8 +17,9 @@ func TestStorageQuotaReadOnly(t *testing.T) {
 	_, db, ts := newTestServer(t, true)
 	db.CreateCache("default", "q", true, 40)
 
-	// Tiny plan: 1 byte of logical storage.
-	plan, err := db.CreatePlan(&store.Plan{Name: "tiny", MaxStorage: 1})
+	// A plan with room for the first path and nothing else.
+	data := []byte("some data that fills the plan")
+	plan, err := db.CreatePlan(&store.Plan{Name: "tiny", MaxStorage: int64(len(data))})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -29,26 +31,26 @@ func TestStorageQuotaReadOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// First push: under quota (0 < 1), lands.
-	data := []byte("some data that will exceed one byte")
 	pushFake(t, ts, "q", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", data, "")
 
-	// Now logical bytes >= 1: path registration is rejected (chunk uploads
-	// aren't individually gated; the path gate is what admits data).
+	// The plan is full: neither a chunk nor a path that reuses a stored one gets
+	// in.
 	more := []byte("more")
-	ch, narHash, narSize := fakeNar(more)
-	r := put(t, ts, "/c/default/q/api/chunk/"+ch, more, "")
-	r.Body.Close()
+	unstored, _, _ := fakeNar(more)
+	if r := put(t, ts, "/c/default/q/api/chunk/"+unstored, more, ""); r.StatusCode != http.StatusForbidden {
+		t.Fatalf("over-quota chunk → %d want 403", r.StatusCode)
+	}
+	ch, narHash, narSize := fakeNar(data)
 	body, _ := json.Marshal(api.PathReq{
 		StorePath: "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-more",
 		NarHash:   narHash, NarSize: narSize, Chunks: []string{ch},
 	})
-	if r := put(t, ts, "/c/default/q/api/path", body, ""); r.StatusCode != http.StatusForbidden {
+	if r := put(t, ts, api.Link(api.RoutePath, "default", "q"), body, ""); r.StatusCode != http.StatusForbidden {
 		t.Fatalf("over-quota put-path → %d want 403", r.StatusCode)
 	}
 
 	// Pull still works.
-	resp, _ := http.Get(ts.URL + "/c/default/q/nar/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.nar")
+	resp, _ := http.Get(ts.URL + api.Link(api.RouteNar, "default", "q", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.nar"))
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("over-quota pull → %d want 200", resp.StatusCode)
 	}
@@ -64,10 +66,10 @@ func TestRetentionCeiling(t *testing.T) {
 	pushFake(t, ts, "r", "cccccccccccccccccccccccccccccccc", data, "")
 
 	// Backdate the path's accessed time far past any ceiling.
-	c, _ := db.GetCache("default", "r")
+	c, _ := db.GetCache(context.Background(), "default", "r")
 	// minAge is hugely negative so the guard (now-accessed < minAge) never
 	// short-circuits a backwards stamp.
-	db.TouchPath(c.ID, "cccccccccccccccccccccccccccccccc", time.Now().Add(-48*time.Hour).Unix(), -1<<62)
+	db.TouchPaths(c.ID, []string{"cccccccccccccccccccccccccccccccc"}, time.Now().Add(-48*time.Hour).Unix(), -1<<62)
 
 	// Plan ceiling: 1h retention.
 	plan, err := db.CreatePlan(&store.Plan{Name: "short", MaxRetention: 3600})
@@ -79,10 +81,10 @@ func TestRetentionCeiling(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, _, err := s.runGC(t.Context()); err != nil {
+	if _, err := s.runGC(t.Context(), 0); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.GetPath(c.ID, "cccccccccccccccccccccccccccccccc"); err == nil {
+	if _, err := db.GetPath(context.Background(), c.ID, "cccccccccccccccccccccccccccccccc"); err == nil {
 		t.Fatal("path older than the plan ceiling survived the sweep")
 	}
 }
@@ -95,7 +97,7 @@ func TestEgressRollup(t *testing.T) {
 	data := []byte("bytes that leave the building")
 	pushFake(t, ts, "e", "dddddddddddddddddddddddddddddddd", data, "")
 
-	resp, _ := http.Get(ts.URL + "/c/default/e/nar/dddddddddddddddddddddddddddddddd.nar")
+	resp, _ := http.Get(ts.URL + api.Link(api.RouteNar, "default", "e", "dddddddddddddddddddddddddddddddd.nar"))
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("pull → %d", resp.StatusCode)
 	}

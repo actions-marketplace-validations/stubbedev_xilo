@@ -15,20 +15,29 @@ jobs:
   update:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
           fetch-depth: 0
-      - uses: DeterminateSystems/nix-installer-action@v23
-      - uses: nix-community/cache-nix-action@v7
+      - uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
         with:
-          primary-key: nix-${{ runner.os }}-${{ hashFiles('**/flake.lock', '**/Cargo.lock', '**/go.sum') }}
-          restore-prefixes-first-match: nix-${{ runner.os }}-
+          source-tag: v3.24.5
+      - id: nix
+        shell: bash
+        run: echo "version=$(nix --version | awk '{print $NF}')" >> "$GITHUB_OUTPUT"
+      - uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7.0.2
+        with:
+          primary-key: nix-${{ steps.nix.outputs.version }}-${{ runner.os }}-${{ hashFiles('**/flake.lock', '**/Cargo.lock', '**/go.sum') }}
+          restore-prefixes-first-match: nix-${{ steps.nix.outputs.version }}-${{ runner.os }}-
           purge: true
-          purge-prefixes: nix-${{ runner.os }}-
+          purge-prefixes: nix-${{ steps.nix.outputs.version }}-${{ runner.os }}-
           purge-created: 0
           purge-primary-key: never
           gc-max-store-size-linux: 5G
+      - uses: ./
+        with:
+          url: ${{ vars.XILO_URL }}
+          cache: ${{ vars.XILO_CACHE }}
       - name: nix flake update
         run: |
           set -euo pipefail
@@ -44,5 +53,5 @@ jobs:
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git add flake.lock
-          git commit -m 'chore: weekly flake.lock update [skip ci]'
+          git commit -m 'chore: weekly lock update [skip ci]'
           git push origin HEAD:master

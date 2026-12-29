@@ -3,6 +3,7 @@ package server
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"strconv"
 	"strings"
@@ -11,7 +12,7 @@ import (
 
 	"github.com/go-webauthn/webauthn/protocol"
 	"github.com/go-webauthn/webauthn/webauthn"
-
+	"github.com/stubbedev/xilo/internal/api"
 	"github.com/stubbedev/xilo/internal/config"
 	"github.com/stubbedev/xilo/internal/server/views"
 	"github.com/stubbedev/xilo/internal/store"
@@ -65,7 +66,7 @@ func (s *Server) loadAllPasskeys() (passkeyUser, error) {
 	if err != nil {
 		return passkeyUser{}, err
 	}
-	pu := passkeyUser{id: []byte("xilo-admin"), name: "xilo"}
+	pu := passkeyUser{id: []byte("xilo-admin"), name: appName}
 	pu.fillCreds(rows)
 	return pu, nil
 }
@@ -80,7 +81,7 @@ func newWebAuthn(cfg *config.Config) func() (*webauthn.WebAuthn, error) {
 			rpID = rpID[:i] // RP ID is a domain — no port
 		}
 		return webauthn.New(&webauthn.Config{
-			RPDisplayName: "xilo",
+			RPDisplayName: appName,
 			RPID:          rpID,
 			RPOrigins:     []string{strings.TrimSuffix(cfg.BaseURL, "/")},
 			// A passkey replaces username+password, so it must itself be strong:
@@ -93,57 +94,51 @@ func newWebAuthn(cfg *config.Config) func() (*webauthn.WebAuthn, error) {
 	})
 }
 
-// ceremonies holds the single in-flight registration/login challenge each.
-// Last begin wins; entries expire after two minutes.
+const ceremonyTTL = 2 * time.Minute
+
+// ceremonies holds in-flight WebAuthn challenges, each answerable once. They
+// are keyed by the challenge itself, so nobody starting a ceremony can end
+// someone else's: starting a sign-in takes no authentication at all.
 type ceremonies struct {
-	mu       sync.Mutex
-	reg      *webauthn.SessionData
-	regUser  int64 // account the registration belongs to
-	regExp   time.Time
-	login    *webauthn.SessionData
-	loginExp time.Time
+	mu      sync.Mutex
+	pending map[string]ceremony
 }
 
-func (c *ceremonies) putReg(sd *webauthn.SessionData, userID int64) {
-	c.mu.Lock()
-	c.reg, c.regUser, c.regExp = sd, userID, time.Now().Add(2*time.Minute)
-	c.mu.Unlock()
+type ceremony struct {
+	session *webauthn.SessionData
+	userID  int64
+	expires time.Time
 }
 
-func (c *ceremonies) takeReg() (*webauthn.SessionData, int64) {
+func (c *ceremonies) put(session *webauthn.SessionData, userID int64, now time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	sd, uid := c.reg, c.regUser
-	c.reg = nil
-	if sd == nil || time.Now().After(c.regExp) {
-		return nil, 0
+	if c.pending == nil {
+		c.pending = map[string]ceremony{}
 	}
-	return sd, uid
+	maps.DeleteFunc(c.pending, func(_ string, p ceremony) bool { return now.After(p.expires) })
+	c.pending[session.Challenge] = ceremony{session: session, userID: userID, expires: now.Add(ceremonyTTL)}
 }
 
-func (c *ceremonies) putLogin(sd *webauthn.SessionData) {
-	c.mu.Lock()
-	c.login, c.loginExp = sd, time.Now().Add(2*time.Minute)
-	c.mu.Unlock()
-}
-
-func (c *ceremonies) takeLogin() *webauthn.SessionData {
+func (c *ceremonies) take(challenge string, userID int64, now time.Time) (*webauthn.SessionData, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	sd := c.login
-	c.login = nil
-	if sd == nil || time.Now().After(c.loginExp) {
-		return nil
+	p, ok := c.pending[challenge]
+	if !ok || p.userID != userID {
+		return nil, false
 	}
-	return sd
+	delete(c.pending, challenge)
+	return p.session, !now.After(p.expires)
 }
 
-func (s *Server) registerPasskeyRoutes(mux *http.ServeMux) {
-	mux.HandleFunc("POST /admin/passkeys/register/begin", s.handlePasskeyRegisterBegin)
-	mux.HandleFunc("POST /admin/passkeys/register/finish", s.handlePasskeyRegisterFinish)
-	mux.HandleFunc("POST /admin/passkeys/{id}/delete", s.handlePasskeyDelete)
-	mux.HandleFunc("POST /admin/login/passkey/begin", s.handlePasskeyLoginBegin)
-	mux.HandleFunc("POST /admin/login/passkey/finish", s.handlePasskeyLoginFinish)
+const anyUser = 0
+
+func (s *Server) registerPasskeyRoutes(mux router) {
+	mux.HandleFunc(onPost+views.RoutePasskeyRegisterBegin, s.handlePasskeyRegisterBegin)
+	mux.HandleFunc(onPost+views.RoutePasskeyRegisterFinish, s.handlePasskeyRegisterFinish)
+	mux.HandleFunc(onPost+views.RoutePasskeyDelete, s.handlePasskeyDelete)
+	mux.HandleFunc(onPost+views.RoutePasskeyLoginBegin, s.handlePasskeyLoginBegin)
+	mux.HandleFunc(onPost+views.RoutePasskeyLoginFinish, s.handlePasskeyLoginFinish)
 }
 
 // passkeyName is the default label for a new credential.
@@ -156,13 +151,17 @@ func (s *Server) passkeyName(u *store.User) string {
 }
 
 func jsonOut(w http.ResponseWriter, v any) {
-	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set(api.HeaderContentType, api.MediaJSON)
 	json.NewEncoder(w).Encode(v)
 }
 
 func (s *Server) handlePasskeyRegisterBegin(w http.ResponseWriter, r *http.Request) {
 	u := s.requireUser(w, r)
 	if u == nil {
+		return
+	}
+	if err := s.confirmPassword(r, u); err != nil {
+		uiFail(w, r, http.StatusForbidden, stepUpMsg(r.Context(), err), nil)
 		return
 	}
 	wan, err := s.webAuthn()
@@ -180,7 +179,7 @@ func (s *Server) handlePasskeyRegisterBegin(w http.ResponseWriter, r *http.Reque
 		uiError(w, r, err)
 		return
 	}
-	s.ceremony.putReg(sd, u.ID)
+	s.passkeyRegs.put(sd, u.ID, time.Now())
 	jsonOut(w, opts)
 }
 
@@ -194,8 +193,13 @@ func (s *Server) handlePasskeyRegisterFinish(w http.ResponseWriter, r *http.Requ
 		uiError(w, r, err)
 		return
 	}
-	sd, regUser := s.ceremony.takeReg()
-	if sd == nil || regUser != u.ID {
+	parsed, err := protocol.ParseCredentialCreationResponseBody(r.Body)
+	if err != nil {
+		uiFail(w, r, http.StatusBadRequest, views.T(r.Context(), "err.pkregister"), err)
+		return
+	}
+	sd, ok := s.passkeyRegs.take(parsed.Response.CollectedClientData.Challenge, u.ID, time.Now())
+	if !ok {
 		uiFail(w, r, http.StatusBadRequest, views.T(r.Context(), "err.pkexpired"), nil)
 		return
 	}
@@ -204,7 +208,7 @@ func (s *Server) handlePasskeyRegisterFinish(w http.ResponseWriter, r *http.Requ
 		uiError(w, r, err)
 		return
 	}
-	cred, err := wan.FinishRegistration(user, *sd, r)
+	cred, err := wan.CreateCredential(user, *sd, parsed)
 	if err != nil {
 		uiFail(w, r, http.StatusBadRequest, views.T(r.Context(), "err.pkregister"), err)
 		return
@@ -233,7 +237,11 @@ func (s *Server) handlePasskeyDelete(w http.ResponseWriter, r *http.Request) {
 	if u == nil {
 		return
 	}
-	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err := s.confirmPassword(r, u); err != nil {
+		s.accountFlash(w, r, stepUpMsg(r.Context(), err))
+		return
+	}
+	id, _ := strconv.ParseInt(r.PathValue(api.ParamID), 10, 64)
 	if err := s.db.DeletePasskey(u.ID, id); err != nil {
 		uiError(w, r, err)
 		return
@@ -242,6 +250,10 @@ func (s *Server) handlePasskeyDelete(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handlePasskeyLoginBegin(w http.ResponseWriter, r *http.Request) {
+	if !s.allowLogin(r) {
+		uiFail(w, r, http.StatusTooManyRequests, views.T(r.Context(), "err.throttled"), nil)
+		return
+	}
 	wan, err := s.webAuthn()
 	if err != nil {
 		uiError(w, r, err)
@@ -261,7 +273,7 @@ func (s *Server) handlePasskeyLoginBegin(w http.ResponseWriter, r *http.Request)
 		uiError(w, r, err)
 		return
 	}
-	s.ceremony.putLogin(sd)
+	s.passkeyLogins.put(sd, anyUser, time.Now())
 	jsonOut(w, opts)
 }
 
@@ -281,14 +293,14 @@ func (s *Server) handlePasskeyLoginFinish(w http.ResponseWriter, r *http.Request
 		uiError(w, r, err)
 		return
 	}
-	sd := s.ceremony.takeLogin()
-	if sd == nil {
-		uiFail(w, r, http.StatusBadRequest, views.T(r.Context(), "err.pkloginexp"), nil)
-		return
-	}
 	parsed, err := protocol.ParseCredentialRequestResponseBody(r.Body)
 	if err != nil {
 		uiFail(w, r, http.StatusBadRequest, views.T(r.Context(), "err.pksignin"), err)
+		return
+	}
+	sd, ok := s.passkeyLogins.take(parsed.Response.CollectedClientData.Challenge, anyUser, time.Now())
+	if !ok {
+		uiFail(w, r, http.StatusBadRequest, views.T(r.Context(), "err.pkloginexp"), nil)
 		return
 	}
 	all, err := s.loadAllPasskeys()

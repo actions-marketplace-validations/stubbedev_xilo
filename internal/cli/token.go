@@ -11,6 +11,8 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/stubbedev/xilo/internal/api"
+	"github.com/stubbedev/xilo/internal/push"
+	"github.com/stubbedev/xilo/internal/store"
 )
 
 func tokenCmd() *cobra.Command {
@@ -21,7 +23,7 @@ func tokenCmd() *cobra.Command {
 
 func tokenCreateCmd() *cobra.Command {
 	var cache string
-	var push, pull, manage, admin bool
+	var canPush, canPull, manage, admin bool
 	var ttl time.Duration
 	c := &cobra.Command{
 		Use:   "create <name>",
@@ -29,17 +31,17 @@ func tokenCreateCmd() *cobra.Command {
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			var perms []string
-			if push {
-				perms = append(perms, "push")
+			if canPush {
+				perms = append(perms, store.PermPush)
 			}
-			if pull {
-				perms = append(perms, "pull")
+			if canPull {
+				perms = append(perms, store.PermPull)
 			}
 			if manage {
-				perms = append(perms, "manage")
+				perms = append(perms, store.PermManage)
 			}
 			if admin {
-				perms = append(perms, "admin")
+				perms = append(perms, store.PermAdmin)
 			}
 			if len(perms) == 0 {
 				return errors.New("give at least one of --push / --pull / --manage / --admin")
@@ -68,7 +70,7 @@ func tokenCreateCmd() *cobra.Command {
 			var t api.Token
 			if apic != nil {
 				var resp api.CreateTokenResp
-				if err := apic.do(http.MethodPost, "/api/v1/tokens",
+				if err := apic.do(http.MethodPost, api.RouteTokens,
 					api.CreateTokenReq{Name: args[0], Account: account, Caches: caches, Perms: perms, Expires: expires}, &resp); err != nil {
 					return err
 				}
@@ -94,8 +96,8 @@ func tokenCreateCmd() *cobra.Command {
 			if t.Account != "" {
 				scope = t.Account + "/" + scope
 			}
-			fmt.Printf("%s token %s (id=%d) perms=%s scope=%s\n\n", styleOK("created"), styleAccent(t.Name), t.ID, strings.Join(perms, ","), scope)
-			fmt.Printf("  %s\n\n", styleAccent(secret))
+			fmt.Printf("%s token %s (id=%d) perms=%s scope=%s\n\n", styleOK("created"), styleAccent(push.Printable(t.Name)), t.ID, strings.Join(perms, ","), push.Printable(scope))
+			fmt.Printf("  %s\n\n", styleAccent(push.Printable(secret)))
 			fmt.Println(styleDim("Store it now — it is not recoverable."))
 			fmt.Println("Push:  export XILO_TOKEN=<secret>")
 			fmt.Println("Pull:  add to ~/.netrc:  machine <host> login xilo password <secret>")
@@ -103,8 +105,8 @@ func tokenCreateCmd() *cobra.Command {
 		},
 	}
 	c.Flags().StringVar(&cache, "cache", "", "the single cache this token is valid for, <account>/<cache> (required unless --admin)")
-	c.Flags().BoolVar(&push, "push", false, "grant push")
-	c.Flags().BoolVar(&pull, "pull", false, "grant pull")
+	c.Flags().BoolVar(&canPush, "push", false, "grant push")
+	c.Flags().BoolVar(&canPull, "pull", false, "grant pull")
 	c.Flags().BoolVar(&manage, "manage", false, "grant create/configure/destroy on that one cache")
 	c.Flags().BoolVar(&admin, "admin", false, "grant instance-wide management (root — every cache, token and account)")
 	c.Flags().DurationVar(&ttl, "ttl", 0, "expire the token after this long (e.g. 720h); 0 = never")
@@ -123,7 +125,7 @@ func tokenListCmd() *cobra.Command {
 			}
 			var toks []api.Token
 			if apic != nil {
-				if err := apic.do(http.MethodGet, "/api/v1/tokens", nil, &toks); err != nil {
+				if err := apic.do(http.MethodGet, api.RouteTokens, nil, &toks); err != nil {
 					return err
 				}
 			} else {
@@ -140,24 +142,24 @@ func tokenListCmd() *cobra.Command {
 			now := time.Now().Unix()
 			trows := make([][]string, 0, len(toks))
 			for _, t := range toks {
-				state := styleOK("active")
+				state := styleOK(store.TokenActive)
 				switch {
 				case t.Revoked:
-					state = styleWarn("revoked")
+					state = styleWarn(store.TokenRevoked)
 				case t.Expires != 0 && now >= t.Expires:
-					state = styleDim("expired")
+					state = styleDim(store.TokenExpired)
 				}
 				exp := "never"
 				if t.Expires != 0 {
-					exp = time.Unix(t.Expires, 0).Format("2006-01-02")
+					exp = time.Unix(t.Expires, 0).Format(time.DateOnly)
 				}
 				scope := strings.Join(t.Caches, ",")
 				if t.Account != "" {
 					scope = t.Account + "/" + scope
 				}
 				trows = append(trows, []string{
-					strconv.FormatInt(t.ID, 10), t.Name, state,
-					strings.Join(t.Perms, ","), scope, exp,
+					strconv.FormatInt(t.ID, 10), push.Printable(t.Name), state,
+					push.Printable(strings.Join(t.Perms, ",")), push.Printable(scope), exp,
 				})
 			}
 			fmt.Println(renderTable([]string{"ID", "NAME", "STATUS", "PERMS", "SCOPE", "EXPIRES"}, trows))
@@ -181,7 +183,7 @@ func tokenRevokeCmd() *cobra.Command {
 				return err
 			}
 			if apic != nil {
-				if err := apic.do(http.MethodPost, "/api/v1/tokens/"+args[0]+"/revoke", nil, nil); err != nil {
+				if err := apic.do(http.MethodPost, api.Link(api.RouteTokenRevoke, args[0]), nil, nil); err != nil {
 					return err
 				}
 			} else {

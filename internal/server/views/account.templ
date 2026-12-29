@@ -45,7 +45,7 @@ templ Account(d AccountData) {
 						if d.TOTPEnabled {
 							@ConfirmForm(Confirm{
 								ID:             "totp-off",
-								Action:         "/admin/account/totp/disable",
+								Action:         RouteTOTPDisable,
 								Title:          T(ctx, "confirm.2fa"),
 								Message:        T(ctx, "set.2fa.offmsg"),
 								ConfirmLabel:   T(ctx, "set.2fa.disable"),
@@ -55,9 +55,7 @@ templ Account(d AccountData) {
 								TriggerIcon:    "shield-off",
 								TriggerVariant: button.VariantOutline,
 							}) {
-								@Field("totp-off-current", T(ctx, "set.current")) {
-									@input.Input(input.Props{ID: "totp-off-current", Name: "current", Type: input.TypePassword, Required: true, Attributes: templ.Attributes{"autocomplete": "current-password"}})
-								}
+								@currentPasswordField("totp-off-current")
 							}
 						} else {
 							@totpEnrollDialog()
@@ -83,7 +81,7 @@ templ Account(d AccountData) {
 								</div>
 								@ConfirmForm(Confirm{
 									ID:             "pk-" + strconv.FormatInt(pk.ID, 10),
-									Action:         "/admin/passkeys/" + strconv.FormatInt(pk.ID, 10) + "/delete",
+									Action:         IDLink(RoutePasskeyDelete, pk.ID),
 									Title:          T(ctx, "pk.removetitle"),
 									Message:        Tf(ctx, "pk.removemsg", pk.Name),
 									ConfirmLabel:   T(ctx, "action.remove"),
@@ -93,7 +91,9 @@ templ Account(d AccountData) {
 									IconOnly:       true,
 									TriggerTooltip: T(ctx, "action.remove"),
 									TriggerVariant: button.VariantGhost,
-								})
+								}) {
+									@currentPasswordField("pk-" + strconv.FormatInt(pk.ID, 10) + "-current")
+								}
 							</div>
 						}
 					</div>
@@ -102,11 +102,11 @@ templ Account(d AccountData) {
 			@ListSection(T(ctx, "acct.appearance"), nil) {
 				// Two preferences that apply the moment they are picked, so they
 				// have no Save and therefore no card around them.
-				<form method="post" action="/admin/account/appearance" class="divide-y border-y" onchange="if (event.target.name === 'theme' || event.target.name === 'locale') this.requestSubmit()">
+				<form method="post" action={ templ.SafeURL(RouteAccountAppearance) } class="divide-y border-y" onchange="if (event.target.name === 'theme' || event.target.name === 'locale') this.requestSubmit()">
 					@SettingRow(T(ctx, "acct.palette"), "") {
 						<div class="w-48">
 							@selectbox.SelectBox() {
-								@selectbox.Trigger(selectbox.TriggerProps{Name: "theme", Attributes: templ.Attributes{"aria-label": T(ctx, "acct.palette")}}) {
+								@selectbox.Trigger(selectbox.TriggerProps{Name: FieldTheme, Attributes: templ.Attributes{"aria-label": T(ctx, "acct.palette")}}) {
 									@selectbox.Value(selectbox.ValueProps{})
 								}
 								@selectbox.Content(selectbox.ContentProps{NoSearch: noSearch(len(Palettes))}) {
@@ -122,7 +122,7 @@ templ Account(d AccountData) {
 					@SettingRow(T(ctx, "acct.language"), "") {
 						<div class="w-48">
 							@selectbox.SelectBox() {
-								@selectbox.Trigger(selectbox.TriggerProps{Name: "locale", Attributes: templ.Attributes{"aria-label": T(ctx, "acct.language")}}) {
+								@selectbox.Trigger(selectbox.TriggerProps{Name: FieldLocale, Attributes: templ.Attributes{"aria-label": T(ctx, "acct.language")}}) {
 									@selectbox.Value(selectbox.ValueProps{Placeholder: T(ctx, "acct.langauto")})
 								}
 								@selectbox.Content(selectbox.ContentProps{NoSearch: noSearch(len(Locales) + 1)}) {
@@ -151,10 +151,11 @@ templ emailDialog(d AccountData) {
 			@rowOpener("square-pen", T(ctx, "action.edit"))
 		}
 		@DialogBox(T(ctx, "acct.email"), T(ctx, "acct.emailhint"), false) {
-			<form method="post" action="/admin/account/email" class="mt-2 space-y-4">
+			<form method="post" action={ templ.SafeURL(RouteAccountEmail) } class="mt-2 space-y-4">
 				@Field("email", T(ctx, "acct.emailaddr")) {
-					@input.Input(input.Props{ID: "email", Name: "email", Type: input.TypeEmail, Value: d.User.Email, Placeholder: T(ctx, "ph.email"), Attributes: templ.Attributes{"autocomplete": "email"}})
+					@input.Input(input.Props{ID: "email", Name: FieldEmail, Type: input.TypeEmail, Value: d.User.Email, Placeholder: T(ctx, "ph.email"), Attributes: templ.Attributes{"autocomplete": "email"}})
 				}
+				@currentPasswordField("email-current")
 				@DialogFooter("dlg-email", "check", T(ctx, "action.save"))
 			</form>
 		}
@@ -169,15 +170,13 @@ templ passwordDialog() {
 			@rowOpener("square-pen", T(ctx, "action.edit"))
 		}
 		@DialogBox(T(ctx, "login.password"), T(ctx, "set.password"), false) {
-			<form method="post" action="/admin/account/password" class="mt-2 space-y-4">
-				@Field("cur-pw", T(ctx, "set.current")) {
-					@input.Input(input.Props{ID: "cur-pw", Name: "current", Type: input.TypePassword, Required: true, Attributes: templ.Attributes{"autocomplete": "current-password"}})
-				}
+			<form method="post" action={ templ.SafeURL(RoutePassword) } class="mt-2 space-y-4">
+				@currentPasswordField("cur-pw")
 				@Field("new-pw", T(ctx, "set.new")) {
-					@input.Input(input.Props{ID: "new-pw", Name: "new", Type: input.TypePassword, Required: true, Attributes: pwCheckAttrs()})
+					@input.Input(input.Props{ID: "new-pw", Name: FieldNew, Type: input.TypePassword, Required: true, Attributes: pwCheckAttrs()})
 				}
 				@Field("new-pw2", T(ctx, "set.new2")) {
-					@input.Input(input.Props{ID: "new-pw2", Name: "confirm", Type: input.TypePassword, Required: true, Attributes: pwCheckAttrs()})
+					@input.Input(input.Props{ID: "new-pw2", Name: FieldConfirm, Type: input.TypePassword, Required: true, Attributes: pwCheckAttrs()})
 				}
 				<span id="pw-hint" class="block text-sm"></span>
 				@DialogFooter("dlg-pw", "check", T(ctx, "action.save"))
@@ -186,35 +185,61 @@ templ passwordDialog() {
 	}
 }
 
-// totpEnrollDialog is the enrolment step. The dialog is on the page and opens
-// like any other; the same click asks the server for a secret and fills the
-// body with the QR, because there is nothing to draw until one exists.
+// currentPasswordField is the step-up field of every form that changes how the
+// account signs in.
+templ currentPasswordField(id string) {
+	@Field(id, T(ctx, "set.current")) {
+		@input.Input(input.Props{ID: id, Name: FieldCurrent, Type: input.TypePassword, Required: true, Attributes: templ.Attributes{"autocomplete": "current-password"}})
+	}
+}
+
+// TOTPConfirmBody is the enrolment dialog before there is a secret to draw: the
+// password that asks the server for one.
+templ TOTPConfirmBody(errMsg string) {
+	<form
+		method="post"
+		action={ templ.SafeURL(RouteTOTPEnroll) }
+		class="space-y-4"
+		hx-post={ RouteTOTPEnroll }
+		hx-target="#totp-body"
+		hx-swap="innerHTML"
+	>
+		@currentPasswordField("totp-on-current")
+		if errMsg != "" {
+			<p class="text-sm text-warning">{ errMsg }</p>
+		}
+		@DialogFooter("dlg-totp", "arrow-right", T(ctx, "action.continue"))
+	</form>
+}
+
+// totpEnrollDialog is the enrolment step: the password first, then the QR takes
+// the form's place in the same dialog.
 templ totpEnrollDialog() {
 	@dialog.Dialog(dialog.Props{ID: "dlg-totp"}) {
 		@dialog.Trigger(dialog.TriggerProps{For: "dlg-totp"}) {
-			@button.Button(button.Props{
-				Size: button.SizeSm, Variant: button.VariantOutline, Type: button.TypeButton,
-				Attributes: templ.Attributes{
-					"hx-post":   "/admin/account/totp/enroll",
-					"hx-target": "#totp-body",
-					"hx-swap":   "innerHTML",
-				},
-			}) {
-				@Icon("shield")
-				<span>{ T(ctx, "set.2fa.enable") }</span>
-			}
+			@rowOpener("shield", T(ctx, "set.2fa.enable"))
 		}
 		@DialogBox(T(ctx, "set.enroll"), T(ctx, "set.enrollhint"), false) {
-			<div id="totp-body" class="mt-2"></div>
+			<div id="totp-body" class="mt-2">
+				@TOTPConfirmBody("")
+			</div>
 		}
 	}
 }
 
-// passkeyAddButton starts the browser's own passkey ceremony.
+// passkeyAddButton takes the password, then starts the browser's own passkey
+// ceremony.
 templ passkeyAddButton() {
-	@button.Button(button.Props{Size: button.SizeSm, Variant: button.VariantOutline, Type: button.TypeButton, Attributes: templ.Attributes{"onclick": "xiloPasskeyRegister()"}}) {
-		@Icon("plus")
-		<span>{ T(ctx, "action.add") }</span>
+	@dialog.Dialog(dialog.Props{ID: "dlg-passkey"}) {
+		@dialog.Trigger(dialog.TriggerProps{For: "dlg-passkey"}) {
+			@PlusButton(T(ctx, "action.add"))
+		}
+		@DialogBox(T(ctx, "pk.addtitle"), T(ctx, "pk.addhint"), false) {
+			<form class="mt-2 space-y-4" hx-boost="false" onsubmit="event.preventDefault(); xiloPasskeyRegister(this)">
+				@currentPasswordField("pk-current")
+				@DialogFooter("dlg-passkey", "fingerprint-pattern", T(ctx, "action.continue"))
+			</form>
+		}
 	}
 }
 
@@ -230,7 +255,7 @@ templ rowOpener(icon, label string) {
 // pwCheckAttrs wires a password input to the server-side strength check.
 func pwCheckAttrs() templ.Attributes {
 	return templ.Attributes{
-		"hx-post":      "/admin/account/password/check",
+		"hx-post":      RoutePasswordCheck,
 		"hx-trigger":   "input changed delay:400ms",
 		"hx-include":   "closest form",
 		"hx-params":    "new,confirm",
@@ -244,13 +269,13 @@ func pwCheckAttrs() templ.Attributes {
 // PwHint renders the server's verdict on the new password pair.
 templ PwHint(state string) {
 	switch state {
-		case "short":
+		case PasswordShort:
 			<span class="text-warning">{ T(ctx, "set.pw.short") }</span>
-		case "mismatch":
+		case PasswordMismatch:
 			<span class="text-warning">{ T(ctx, "flash.pwmismatch") }</span>
-		case "weak":
+		case PasswordWeak:
 			<span class="text-warning">{ T(ctx, "set.pw.weak") }</span>
-		case "strong":
+		case PasswordStrong:
 			<span class="text-success">{ T(ctx, "set.pw.strong") }</span>
 	}
 }
@@ -259,12 +284,12 @@ templ PwHint(state string) {
 // done. The whole flow used to be a page of its own, which made adding a
 // second factor feel like leaving the account behind. A wrong code re-renders
 // this body in place, with the same secret, and the dialog stays open.
-templ TOTPEnrollBody(qrDataURI, secret, errMsg string) {
+templ TOTPEnrollBody(qrDataURI templ.SafeURL, secret, errMsg string) {
 	<form
 		method="post"
-		action="/admin/account/totp/enable"
+		action={ templ.SafeURL(RouteTOTPEnable) }
 		class="flex flex-col items-center gap-4"
-		hx-post="/admin/account/totp/enable"
+		hx-post={ RouteTOTPEnable }
 		hx-target="#totp-body"
 		hx-swap="innerHTML"
 	>
@@ -273,7 +298,7 @@ templ TOTPEnrollBody(qrDataURI, secret, errMsg string) {
 			<p class="text-xs text-muted-foreground">{ T(ctx, "set.manual") }</p>
 			<code class="font-mono text-xs">{ secret }</code>
 		</div>
-		@inputotp.InputOTP(inputotp.Props{ID: "totp-code", Name: "code"}) {
+		@inputotp.InputOTP(inputotp.Props{ID: "totp-code", Name: FieldCode}) {
 			@inputotp.Group() {
 				@inputotp.Slot(inputotp.SlotProps{Index: 0})
 				@inputotp.Slot(inputotp.SlotProps{Index: 1})

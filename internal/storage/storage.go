@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"os"
 
 	"github.com/stubbedev/xilo/internal/config"
 )
@@ -19,6 +20,10 @@ type Storage interface {
 	Get(ctx context.Context, key string) (io.ReadCloser, error)
 	Has(ctx context.Context, key string) (bool, error)
 	Delete(ctx context.Context, key string) error
+	// LatencyBound reports whether every read pays a round trip worth hiding
+	// behind prefetch: an object store, or a local root on a network
+	// filesystem.
+	LatencyBound() bool
 }
 
 // BulkDeleter is an optional fast path a Storage may offer: delete many keys
@@ -29,23 +34,41 @@ type BulkDeleter interface {
 	DeleteMany(ctx context.Context, keys []string) error
 }
 
+type FileOpener interface {
+	Open(key string) (*os.File, error)
+}
+
+// Space is a filesystem's size and the bytes still available to xilo.
+type Space struct {
+	Free  uint64
+	Total uint64
+}
+
+// SpaceReporter is implemented by backends that sit on a filesystem whose
+// free space can run out under them (local). Object stores have no such floor.
+type SpaceReporter interface {
+	Space() (Space, error)
+}
+
+const chunkPrefix = "chunk/"
+
 // ChunkKey is the storage key for a chunk given its sha256 hex hash. Sharded by
 // the first two hex chars so no single directory/prefix holds every chunk.
 func ChunkKey(hash string) string {
 	if len(hash) < 2 {
-		return "chunk/" + hash
+		return chunkPrefix + hash
 	}
-	return "chunk/" + hash[:2] + "/" + hash
+	return chunkPrefix + hash[:2] + "/" + hash
 }
 
 // New builds the Storage backend selected by cfg.Storage.Backend.
 func New(cfg config.Storage) (Storage, error) {
 	switch cfg.Backend {
-	case "", "local":
+	case "", config.BackendLocal:
 		return NewLocal(cfg.Local.Root)
-	case "s3":
+	case config.BackendS3:
 		return NewS3(cfg.S3)
 	default:
-		return nil, fmt.Errorf("unknown storage backend %q (want local|s3)", cfg.Backend)
+		return nil, fmt.Errorf("unknown storage backend %q (want %s|%s)", cfg.Backend, config.BackendLocal, config.BackendS3)
 	}
 }

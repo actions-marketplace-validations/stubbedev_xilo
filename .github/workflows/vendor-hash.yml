@@ -1,0 +1,18 @@
+name: vendor-hash
+
+on:
+  pull_request:
+    paths:
+      - "**/go.mod"
+      - "**/go.sum"
+
+permissions:
+  contents: read
+
+jobs:
+  vendor-hash:
+    uses: stubbedev/lys-ci/.github/workflows/vendor-hash.yml@08b5ff4c8e770f0886507b5304dc43c13ee94487
+    with:
+      recipe: sync-vendor-hash
+    secrets:
+      VENDOR_HASH_DEPLOY_KEY: ${{ secrets.VENDOR_HASH_DEPLOY_KEY }}

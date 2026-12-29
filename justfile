@@ -14,14 +14,19 @@ GO_LDFLAGS := "-X main.version=$(git describe --tags --always --dirty 2>/dev/nul
 
 # Regenerate templ views (internal/server/views/*_templ.go).
 generate:
-    templ generate
+    go tool templ generate
 
-# Rebuild the Tailwind stylesheet (internal/server/static/xilo-tw.css) from the
-# templ views + templui component sources. The output is a generated artifact
-# (git-ignored, embedded via //go:embed); every build recipe runs this first.
+# Rebuild the committed Tailwind stylesheet (internal/server/static/xilo-tw.css)
+# from the templ views + templui component sources, with the tailwindcss_4 of
+# the flake's locked nixpkgs: the one pin css-check compares against.
 css:
-    TAILWINDCSS='nix run nixpkgs#tailwindcss_4 --' ./scripts/build-css.sh
+    TAILWINDCSS='nix run --inputs-from . nixpkgs#tailwindcss_4 --' ./scripts/build-css.sh
     @echo "Built internal/server/static/xilo-tw.css"
+
+# Strict read-only check (just check, CI): the committed stylesheet is exactly
+# what the views and the pinned Tailwind produce.
+css-check: css
+    git diff --exit-code -- internal/server/static/xilo-tw.css
 
 # Build the binary into ./bin/ (regenerates views first).
 build: css generate
@@ -33,7 +38,7 @@ build: css generate
 # (caches, tokens, users, orgs, pushed store paths, activity) behind air, so
 # every .go/.templ/.css save rebuilds, restarts and patches the open page in
 # place (no full reload).
-# http://localhost:8090, sign in admin / demo. Ctrl-C stops.
+# http://localhost:8090, sign in admin / demo-demo. Ctrl-C stops.
 dev:
     ./scripts/dev.sh
 
@@ -87,10 +92,10 @@ sync-schema:
         echo "sync-schema: schema already in sync"; \
     fi
 
-# Rewrite every hand-written Go version pin from go.mod: the release image,
-# the k6 race-profile image, and the nix package's compiler. Same contract as
-# sync-schema and sync-vendor-hash -- anything that can be regenerated is, and
-# nobody edits these by hand.
+# Rewrite every hand-written Go version pin from go.mod: the release image
+# and the k6 race-profile image. Same contract as sync-schema and
+# sync-vendor-hash -- anything that can be regenerated is, and nobody edits
+# these by hand.
 #
 # go.mod is the source of truth because Docker's FROM cannot read a file, so
 # an image tag has to be a literal somewhere; making it a derived literal is
@@ -98,11 +103,41 @@ sync-schema:
 # GOTOOLCHAIN=auto is set wherever those images build, so even a stale pin
 # fetches the right compiler instead of refusing to build.
 sync-toolchain:
-    ./scripts/toolchain.sh sync
+    #!/usr/bin/env bash
+    set -euo pipefail
+    want=$(awk '/^go [0-9]/ {split($2, v, "."); print v[1] "." v[2]; exit}' go.mod)
+    [ -n "$want" ] || { echo "sync-toolchain: no go directive in go.mod" >&2; exit 1; }
+    sed -i -E "s/golang:[0-9]+\.[0-9]+-alpine/golang:${want}-alpine/" Dockerfile
+    sed -i -E "s/image: golang:[0-9]+\.[0-9]+$/image: golang:${want}/" tests/k6/compose.yaml
 
-# Strict read-only pin check (what CI and `just check` run).
+# Strict read-only pin check (what CI and `just check` run): every pin must
+# spell go.mod's version. Presence checks, not a diff -- a half-done edit
+# elsewhere in one of these files is not drift.
 toolchain-check:
-    ./scripts/toolchain.sh check
+    #!/usr/bin/env bash
+    set -euo pipefail
+    want=$(awk '/^go [0-9]/ {split($2, v, "."); print v[1] "." v[2]; exit}' go.mod)
+    [ -n "$want" ] || { echo "toolchain-check: no go directive in go.mod" >&2; exit 1; }
+    drift=0
+    grep -q -- "golang:${want}-alpine" Dockerfile || { echo "DRIFT Dockerfile does not pin Go ${want}" >&2; drift=1; }
+    grep -q -- "image: golang:${want}" tests/k6/compose.yaml || { echo "DRIFT tests/k6/compose.yaml does not pin Go ${want}" >&2; drift=1; }
+    [ "$drift" -eq 0 ] && echo "every Go pin matches go.mod (${want})"
+    exit "$drift"
+
+# Every OS Nix runs on, full binary and client alike: vet compiles the
+# tests too, so a platform-specific symbol in a shared file fails here and
+# not on a user's machine.
+platforms := "linux darwin freebsd"
+
+platforms-check: generate
+    #!/usr/bin/env bash
+    set -euo pipefail
+    for os in {{platforms}}; do
+        for tags in "" noserver; do
+            CGO_ENABLED=0 GOOS="$os" go vet -tags "$tags" ./...
+        done
+    done
+    echo "vetted on {{platforms}}"
 
 # Strict read-only schema check (what CI runs on PRs).
 schema-check:
@@ -127,19 +162,19 @@ update:
     go mod tidy
     just sync-vendor-hash
 
-# Re-pin flake.nix vendorHash from go.mod/go.sum. Same contract as
+# Re-pin nix/package.nix vendorHash from go.mod/go.sum. Same contract as
 # sync-schema: anything that can be regenerated is. Run after any dep
 # change (`just update` does it for you).
 sync-vendor-hash:
     #!/usr/bin/env bash
     set -euo pipefail
-    sed -i 's|vendorHash = "[^"]*";|vendorHash = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";|' flake.nix
+    sed -i 's|vendorHash = "[^"]*";|vendorHash = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";|' nix/package.nix
     got=$( (nix build .#default --no-link 2>&1 || true) | sed -n 's/.*got: *//p' | head -1)
     if [ -z "$got" ]; then
         echo "sync-vendor-hash: could not extract vendor hash from nix build output" >&2
         exit 1
     fi
-    sed -i "s|vendorHash = \"[^\"]*\";|vendorHash = \"$got\";|" flake.nix
+    sed -i "s|vendorHash = \"[^\"]*\";|vendorHash = \"$got\";|" nix/package.nix
     echo "vendorHash → $got"
     nix build .#default --no-link
     echo "nix build OK"
@@ -147,7 +182,7 @@ sync-vendor-hash:
 # Strict read-only check: the nix package builds with the committed
 # vendorHash (catches go.mod/flake drift; what CI runs on PRs).
 nix-check:
-    nix build .#default --no-link
+    nix build .#default ".#checks.$(nix eval --impure --raw --expr builtins.currentSystem).module-secrets" --no-link
     @echo "nix package in sync"
 
 # Known vulnerabilities in the dependency graph, filtered to the ones actually
@@ -174,7 +209,12 @@ coverage:
     }
 
 # Everything CI checks.
-check: lint test schema-check toolchain-check nix-check coverage
+check: lint test css-check platforms-check schema-check toolchain-check nix-check brand-check action-check coverage
+
+# Syntax-check the GitHub Action's scripts and run their tests.
+action-check:
+    for f in action/*.mjs; do node --check "$f"; done
+    node --test action/*.test.mjs
 
 # ─────────────────────────── Run & Dev ───────────────────────────
 
@@ -405,37 +445,25 @@ bench TARGETS="xilo,attic,harmonia,nixserve,s3,garage":
     ./tests/bench/bench.sh --targets {{ TARGETS }} --json tests/bench/results.json
     just perf-charts
 
-# Reads tests/k6/baselines/*.json and tests/bench/results.json. The SVGs are
-# generated artifacts that still have to be committed, since a README image
-# cannot be built on demand by whoever is reading it.
-#
-# Redraw docs/perf/*.svg, the README's performance graphics.
+# Reads tests/k6/baselines/*.json and tests/bench/results.json, draws the
+# per-theme SVG charts in docs/perf, and rewrites the <!-- perfchart:NAME -->
+# regions in README.md and docs/benchmarks.md that show them.
 perf-charts:
     go run ./tools/perfchart
 
-# Fails when the committed charts no longer match the committed numbers, which
+# Fails when a committed chart no longer matches the committed numbers, which
 # is what moving a baseline without a redraw leaves behind.
-#
-# Strict read-only check that docs/perf is in sync.
 perf-charts-check:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    go run ./tools/perfchart > /dev/null
-    drift=$(git status --porcelain docs/perf)
-    if [ -z "$drift" ]; then
-        echo "performance charts in sync"
-        exit 0
-    fi
-    # Untracked and changed are different problems with the same symptom, and
-    # "stale" sends you looking for a diff that is not there.
-    if [ -z "$(echo "$drift" | grep -v '^??')" ]; then
-        echo "::error::docs/perf is not committed yet:"
-        echo "$drift"
-    else
-        echo "::error::docs/perf is stale. Run 'just perf-charts' and commit."
-        git --no-pager diff --stat docs/perf
-    fi
-    exit 1
+    go run ./tools/perfchart -check
+
+# Redraw xilo's mark from its one geometry (tools/brandmark): the favicon, the
+# inline marks the admin embeds, and the animated README banners.
+brand:
+    go run ./tools/brandmark
+
+# Fails when a committed mark no longer matches what tools/brandmark draws.
+brand-check:
+    go run ./tools/brandmark -check
 
 clean:
     rm -rf bin/
@@ -453,6 +481,11 @@ _release-checks:
     DEFAULT_BRANCH=${DEFAULT_BRANCH:-master}
     if [ "$BRANCH" != "$DEFAULT_BRANCH" ]; then
         echo "Error: not on default branch '$DEFAULT_BRANCH' (currently on '$BRANCH')." >&2
+        exit 1
+    fi
+    if [ -n "$(git status --porcelain)" ]; then
+        echo "Error: the tree has uncommitted or untracked files; commit or remove them first:" >&2
+        git status --short >&2
         exit 1
     fi
     # Catch up with the remote first. CI answers every push to the default
@@ -482,7 +515,7 @@ _release-checks:
     just check
     if [ -n "$(git status --porcelain)" ]; then
         echo "Changes detected (formatting / generated artifacts / schema). Committing..."
-        git add -A
+        git add -u
         git commit -m "chore: sync generated artifacts for release"
     fi
     echo "Updating flake.lock..."
@@ -493,8 +526,8 @@ _release-checks:
     fi
     # Re-pins vendorHash against the new lock and re-runs the nix build.
     just sync-vendor-hash
-    if [ -n "$(git status --porcelain flake.nix)" ]; then
-        git add flake.nix
+    if [ -n "$(git status --porcelain nix/package.nix)" ]; then
+        git add nix/package.nix
         git commit -m "chore: update vendorHash for release"
     fi
 

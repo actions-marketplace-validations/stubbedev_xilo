@@ -3,16 +3,21 @@ package server
 import (
 	"net"
 	"net/http"
+	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/stubbedev/xilo/internal/api"
 )
 
-// loginLimiter throttles password attempts per client IP. bcrypt costs
+// attemptLimiter throttles password attempts per key: the client's network
+// for a sign-in, the account for a step-up inside a session. bcrypt costs
 // ~100ms of CPU per attempt, so an unthrottled /admin/login is a free
 // CPU-exhaustion vector (and a brute-force one). Token bucket: burst of 5,
 // one token back every 10s, entries pruned lazily.
-type loginLimiter struct {
+type attemptLimiter struct {
 	mu      sync.Mutex
 	buckets map[string]*bucket
 	now     func() time.Time // test seam
@@ -24,16 +29,16 @@ type bucket struct {
 }
 
 const (
-	loginBurst  = 10
-	loginRefill = 10 * time.Second // one attempt back per this interval
+	attemptBurst  = 10
+	attemptRefill = 10 * time.Second // one attempt back per this interval
 )
 
-func newLoginLimiter() *loginLimiter {
-	return &loginLimiter{buckets: map[string]*bucket{}, now: time.Now}
+func newAttemptLimiter() *attemptLimiter {
+	return &attemptLimiter{buckets: map[string]*bucket{}, now: time.Now}
 }
 
-// allow reports whether ip may attempt a login now, consuming a token if so.
-func (l *loginLimiter) allow(ip string) bool {
+// allow reports whether key may make an attempt now, consuming a token if so.
+func (l *attemptLimiter) allow(key string) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := l.now()
@@ -41,20 +46,20 @@ func (l *loginLimiter) allow(ip string) bool {
 	// Lazy prune: full buckets carry no state worth keeping.
 	if len(l.buckets) > 4096 {
 		for k, b := range l.buckets {
-			if now.Sub(b.last) > loginBurst*loginRefill {
+			if now.Sub(b.last) > attemptBurst*attemptRefill {
 				delete(l.buckets, k)
 			}
 		}
 	}
 
-	b := l.buckets[ip]
+	b := l.buckets[key]
 	if b == nil {
-		b = &bucket{tokens: loginBurst, last: now}
-		l.buckets[ip] = b
+		b = &bucket{tokens: attemptBurst, last: now}
+		l.buckets[key] = b
 	}
-	b.tokens += now.Sub(b.last).Seconds() / loginRefill.Seconds()
-	if b.tokens > loginBurst {
-		b.tokens = loginBurst
+	b.tokens += now.Sub(b.last).Seconds() / attemptRefill.Seconds()
+	if b.tokens > attemptBurst {
+		b.tokens = attemptBurst
 	}
 	b.last = now
 	if b.tokens < 1 {
@@ -64,12 +69,33 @@ func (l *loginLimiter) allow(ip string) bool {
 	return true
 }
 
+func (s *Server) allowLogin(r *http.Request) bool {
+	if s.logins.allow(limiterKey(s.clientIP(r))) {
+		return true
+	}
+	s.metrics.authFailures.Add(1)
+	return false
+}
+
+// limiterKey folds an IPv6 address into its /64, the smallest block a single
+// subscriber is handed: per address, one client would own 2^64 buckets.
+func limiterKey(ip string) string {
+	addr, err := netip.ParseAddr(ip)
+	if err != nil {
+		return ip
+	}
+	addr = addr.Unmap()
+	if addr.Is4() {
+		return addr.String()
+	}
+	return netip.PrefixFrom(addr.WithZone(""), 64).Masked().String()
+}
+
 // clientIP extracts the real client IP for rate limiting and activities.
-// Forwarding headers are honored only when the direct peer is a loopback or
-// private address — i.e. a reverse proxy colocated with xilo, the default
-// deployment. A client connecting directly from a public address can't forge
-// its IP: its peer is public, so its headers are ignored and rate limiting
-// keys on the real socket peer.
+// Forwarding headers are honored only when the direct peer is in one of the
+// proxy networks (trusted_proxies, by default every local one: a reverse proxy
+// colocated with xilo). A client connecting directly from elsewhere can't forge
+// its IP: its headers are ignored and rate limiting keys on the socket peer.
 //
 // The trusted proxy APPENDS the real client as the Nth-from-last entry of
 // X-Forwarded-For (nginx's proxy_add_x_forwarded_for and equivalents), so we
@@ -88,23 +114,35 @@ func (s *Server) clientIP(r *http.Request) string {
 	if hops == 0 {
 		hops = 1 // default: one colocated reverse proxy
 	}
-	ip := net.ParseIP(host)
-	if ip == nil || (!ip.IsLoopback() && !ip.IsPrivate() && !ip.IsLinkLocalUnicast()) {
+	peer, err := netip.ParseAddr(host)
+	if err != nil || !slices.ContainsFunc(s.cfg.ProxyNetworks(), func(p netip.Prefix) bool { return p.Contains(peer.Unmap().WithZone("")) }) {
 		return host
 	}
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+	if xff := r.Header.Get(api.HeaderForwardedFor); xff != "" {
 		parts := strings.Split(xff, ",")
 		// The entry our own proxy wrote sits hops from the right.
 		if idx := len(parts) - hops; idx >= 0 && idx < len(parts) {
-			if v := strings.TrimSpace(parts[idx]); v != "" {
-				return v
+			if ip, ok := forwardedAddr(parts[idx]); ok {
+				return ip
 			}
 		}
 	}
 	// Fallback: X-Real-IP, which the trusted proxy must OVERWRITE (not pass
 	// through) for this to be safe. Single-valued, so it can't be hop-indexed.
-	if xr := strings.TrimSpace(r.Header.Get("X-Real-Ip")); xr != "" {
-		return xr
+	if ip, ok := forwardedAddr(r.Header.Get(api.HeaderRealIP)); ok {
+		return ip
 	}
 	return host
+}
+
+// forwardedAddr reads one forwarded entry, which some proxies write with a port.
+func forwardedAddr(v string) (string, bool) {
+	v = strings.TrimSpace(v)
+	if addr, err := netip.ParseAddr(v); err == nil {
+		return addr.String(), true
+	}
+	if ap, err := netip.ParseAddrPort(v); err == nil {
+		return ap.Addr().String(), true
+	}
+	return "", false
 }
